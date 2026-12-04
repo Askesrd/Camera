@@ -5,6 +5,8 @@
 !/.gitignore
 !/Camera.py
 !/Control.py
+!/ASI.py
+!/G474.py
 !/Laplacian.py
 !/ScanStorage.py
 !/Scan.py

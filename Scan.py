@@ -14,7 +14,7 @@ import cv2 as cv
 import numpy as np
 from PyQt5.QtCore import QThread, Qt, pyqtSignal
 
-from Control import MAX_Z_MOVE_STEPS, Z_CHUNK_STEPS, Z_REFERENCE_FIELDS, check_z_target
+from Control import MAX_Z_MOVE_STEPS, MAX_XY_MOVE_MM, Z_CHUNK_STEPS, Z_REFERENCE_FIELDS, check_z_target, xy_units
 from Laplacian import tenengrad
 from ScanStorage import create_session, create_run, write_json, write_image, commit_sample, read_run
 
@@ -25,13 +25,104 @@ MAX_SCAN_POINTS = 2000
 def point_target(run, record):
     """只接受当前 Run 内已提交的真实点，不使用曲线插值或理论微米数。"""
     target = record.get("target_steps")
-    if (not isinstance(run.get("run_id"), str) or not run["run_id"]
+    if (run.get("scan_kind", "z") != "z" or not isinstance(run.get("run_id"), str) or not run["run_id"]
             or record.get("run_id") != run["run_id"] or type(record.get("sample_id")) is not int
             or record["sample_id"] < 0 or record.get("capture_status") != "committed"
             or type(target) is not int or type(record.get("acknowledged_steps")) is not int or record["acknowledged_steps"] != target
             or record.get("z_reference_id", run.get("z_reference_id")) != run.get("z_reference_id")):
         raise ValueError("所选记录缺少有效的已提交整数位置")
     return target
+
+
+def best_focus_point(run, records):
+    valid = []
+    for record in records:
+        try:
+            point_target(run, record)
+            score = record.get("focus_score")
+            if (type(score) in (int, float) and math.isfinite(score)
+                    and record.get("image_status", "ok") == "ok"):
+                valid.append(record)
+        except (ValueError, KeyError, TypeError):
+            continue
+    if not valid:
+        raise ValueError("当前 Z 扫描没有有效的已提交采样点")
+    return max(valid, key=lambda r: (r["focus_score"], -r["sample_id"]))
+
+
+def make_xy_focus(run, records, position):
+    record = best_focus_point(run, records)
+    target = point_target(run, record)
+    check_z_target(position, target, run)
+    if position["z_command_steps"] != target:
+        raise ValueError("请先显式返回本轮最高分的有效采样点，再确认固定 Z")
+    return {"run_id": run["run_id"], "sample_id": record["sample_id"], "target_steps": target,
+            "focus_score": record["focus_score"], "context": {key: run.get(key) for key in Z_REFERENCE_FIELDS}}
+
+
+def check_xy_focus(source, position, same_view=True):
+    if not isinstance(source, dict) or not source.get("run_id") or type(source.get("sample_id")) is not int:
+        raise ValueError("请先完成 Z 扫描、返回最高分点并确认固定 Z")
+    context = source.get("context", {})
+    check_z_target(position)
+    for key in Z_REFERENCE_FIELDS:
+        if key == "view_context_id" and not same_view:
+            continue
+        if context.get(key) is None or context[key] != position.get(key):
+            raise ValueError("固定 Z 的连接、参考、比例或起始视野已改变，请重新确认")
+    if type(source.get("target_steps")) is not int or source["target_steps"] != position["z_command_steps"]:
+        raise ValueError("Z 已改变，不再符合本轮固定高度")
+
+
+def check_scan_image(width, height, roi):
+    if any(type(v) is not int or v <= 0 for v in (width, height)):
+        raise ValueError("相机尺寸无效")
+    if roi is not None and (len(roi) != 4 or any(type(v) is not int for v in roi)
+            or min(roi[:2]) < 0 or min(roi[2:]) < 8 or roi[0] + roi[2] > width or roi[1] + roi[3] > height):
+        raise ValueError("ROI 越界或小于 8×8 原始像素")
+
+
+def make_xy_plan(x_min, x_max, y_min, y_max, x_step, y_step, width, height, roi=None):
+    check_scan_image(width, height, roi)
+    left, right, bottom, top, dx, dy = [xy_units(v) for v in (x_min, x_max, y_min, y_max, x_step, y_step)]
+    if left > right or bottom > top or not 0 < dx <= 100000 or not 0 < dy <= 100000:
+        raise ValueError("XY 范围须从小到大，步长须为 0.0001–10 mm")
+    counts = [(b - a) // step + 1 + ((b - a) % step != 0) for a, b, step in ((left, right, dx), (bottom, top, dy))]
+    if counts[0] * counts[1] > MAX_SCAN_POINTS:
+        raise ValueError("XY 计划超过 2000 点，请减小范围或增大步长")
+    xs = list(range(left, right, dx)) + [right]
+    ys = list(range(bottom, top, dy)) + [top]
+    targets = []
+    for row, y in enumerate(ys):
+        for column in (range(len(xs)) if row % 2 == 0 else range(len(xs) - 1, -1, -1)):
+            targets.append({"row": row, "column": column, "acquisition_order": len(targets),
+                            "x_mm": xs[column] / 10000, "y_mm": y / 10000})
+    count = len(targets)
+    raw = count * width * height * 3
+    return {"scan_kind": "xy", "route": "serpentine", "rows": len(ys), "columns": len(xs),
+        "x_min_mm": x_min, "x_max_mm": x_max, "y_min_mm": y_min, "y_max_mm": y_max,
+        "x_step_mm": x_step, "y_step_mm": y_step, "targets": targets, "target_count": count,
+        "raw_image_bytes": raw, "memory_estimate_bytes": width * height * 3 * 16,
+        "disk_estimate_bytes": math.ceil(raw * 1.1) + count * 16384 + 1048576}
+
+
+def check_xy_plan_position(plan, position, connection_id):
+    xy = position.get("xy_position_mm")
+    if (not position.get("xy_ready") or position.get("xy_connection_id") != connection_id or not isinstance(xy, dict)):
+        raise ValueError("XY 未就绪、位置未确认或连接已改变，请重新核对并预览路线")
+    x, y = xy_units(xy.get("x_mm")), xy_units(xy.get("y_mm"))
+    if not (xy_units(plan["x_min_mm"]) <= x <= xy_units(plan["x_max_mm"])
+            and xy_units(plan["y_min_mm"]) <= y <= xy_units(plan["y_max_mm"])):
+        raise ValueError("当前 XY 须位于人工确认的扫描矩形内，请先手动定位")
+    first = plan["targets"][0]
+    if max(abs(x - xy_units(first["x_mm"])), abs(y - xy_units(first["y_mm"]))) > MAX_XY_MOVE_MM * 10000:
+        raise ValueError("到首点的单轴距离超过 10 mm，请先手动靠近")
+
+
+def check_xy_capture(position, confirmed):
+    if (not position.get("xy_ready") or position.get("xy_position_mm") != confirmed.get("xy_position_mm")
+            or any(position.get(key) != confirmed.get(key) for key in ("xy_connection_id", "view_context_id"))):
+        raise ValueError("DONE 后 XY 连接、视野或位置已改变，本点不提交")
 
 
 def make_fine_source(run, records, interval):
@@ -76,6 +167,7 @@ def check_fine_scan(config, position):
 
 
 def make_scan_plan(a, b, interval, width, height, roi=None):
+    check_scan_image(width, height, roi)
     if any(type(v) is not int for v in (a, b, interval, width, height)):
         raise ValueError("端点、间隔和图像尺寸必须是整数")
     span = abs(b - a)
@@ -84,11 +176,6 @@ def make_scan_plan(a, b, interval, width, height, roi=None):
     count = span // interval + 1 + (span % interval != 0)
     if count > MAX_SCAN_POINTS or width <= 0 or height <= 0:
         raise ValueError("计划超过 2000 点，或相机尺寸无效")
-    if roi is not None:
-        if (len(roi) != 4 or any(type(v) is not int for v in roi)
-                or roi[0] < 0 or roi[1] < 0 or min(roi[2:]) < 8
-                or roi[0] + roi[2] > width or roi[1] + roi[3] > height):
-            raise ValueError("ROI 越界或小于 8×8 原始像素")
     direction = 1 if b > a else -1
     targets = list(range(a, b, direction * interval)) + [b]
     raw_bytes = count * width * height * 3
@@ -121,18 +208,20 @@ class ScanThread(QThread):
         self.session_context = None
         self.run_dir = None
         self.emitted_ids = set()
+        self.last_motion_result = None
         # DirectConnection 只做有界入队，不把三张原图排进 GUI 的事件队列。
         control.result_ready.connect(self.on_control_result, Qt.DirectConnection)
         camera.camera_result.connect(self.on_camera_result, Qt.DirectConnection)
 
     def configure(self, config, kind="scan"):
-        if kind not in ("scan", "revisit") or self.isRunning() or self.control_owned or self.camera_owned:
+        if kind not in ("scan", "revisit", "xy_scan") or self.isRunning() or self.control_owned or self.camera_owned:
             return False
         self.config = copy.deepcopy(config)
         self.task_kind = kind
         self.owner = None
         self.run_dir = None
         self.emitted_ids.clear()
+        self.last_motion_result = None
         self.cancelled.clear()
         return True
 
@@ -184,8 +273,18 @@ class ScanThread(QThread):
                         raise RuntimeError("控制器或相机线程已退出")
                     continue
                 if not cleanup and (self.cancelled.is_set() or result["status"] == "cancelled"):
+                    if source == "control" and result.get("command") == "xy_to":
+                        self.last_motion_result = {key: result.get(key) for key in
+                            ("wire_request_id", "stop_request_id", "wire_status", "wire_error_code", "stop_error_code",
+                             "status", "error", "xy_readback_mm", "motion_outcome_unknown", "write_uncertain",
+                             "stop_confirmed", "resync_status", "stop_error")}
                     raise InterruptedError("任务已取消")
                 if result["status"] != "completed":
+                    if source == "control" and result.get("command") == "xy_to":
+                        self.last_motion_result = {key: result.get(key) for key in
+                            ("wire_request_id", "stop_request_id", "wire_status", "wire_error_code", "stop_error_code",
+                             "status", "error", "xy_readback_mm", "motion_outcome_unknown", "write_uncertain",
+                             "stop_confirmed", "resync_status", "stop_error")}
                     raise RuntimeError(result.get("error") or "设备没有返回有效完成结果")
                 return result
             raise TimeoutError("等待设备的结构化结果超时，未发送下一步")
@@ -217,16 +316,29 @@ class ScanThread(QThread):
             self.run_revisit()
             return
         status, error, cleanup_error, committed = "failed", None, None, 0
+        xy_scan = self.task_kind == "xy_scan"
         run = None
         try:
             self.change_state("PREPARING")
             config = copy.deepcopy(self.config)
             position = config["position"]
-            check_fine_scan(config, position)
+            if xy_scan:
+                check_xy_focus(config.get("focus_source"), position)
+            else:
+                check_fine_scan(config, position)
             if config.get("approach_steps", 0) != 0:
                 raise ValueError("同向接近尚未启用，请使用 0 脉冲")
-            plan = make_scan_plan(config["a_steps"], config["b_steps"], config["interval_steps"],
-                                  config["width"], config["height"], config.get("roi"))
+            if xy_scan:
+                plan = make_xy_plan(*(config[key] for key in ("x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm",
+                    "x_step_mm", "y_step_mm", "width", "height")), config.get("roi"))
+                tolerance = config.get("xy_tolerance_mm")
+                if (type(tolerance) not in (int, float) or not math.isfinite(tolerance)
+                        or not 0 <= tolerance <= 1 or not config.get("range_confirmed")):
+                    raise ValueError("请明确输入 XY 位置容差（0–1 mm）并确认区域和路径可用")
+                check_xy_plan_position(plan, position, position.get("xy_connection_id"))
+            else:
+                plan = make_scan_plan(config["a_steps"], config["b_steps"], config["interval_steps"],
+                                      config["width"], config["height"], config.get("roi"))
             settle_ms = config.get("settle_ms", 200)
             if type(settle_ms) is not int or not 0 <= settle_ms <= 60000:
                 raise ValueError("停稳等待须为 0–60000 ms")
@@ -242,7 +354,7 @@ class ScanThread(QThread):
             metadata = {key: value for key, value in config.items() if key not in ("position", "output_dir", "freshness_profile")}
             metadata.update({key: value for key, value in position.items()
                              if key not in ("marks", "motion_busy", "state_monotonic_ns", "control_owner")})
-            metadata.update(plan, focus_algorithm="Tenengrad", algorithm_version="sobel3_mean_v1",
+            metadata.update(plan, scan_kind="xy" if xy_scan else "z", focus_algorithm="Tenengrad", algorithm_version="sobel3_mean_v1",
                 focus_parameters={"ksize": 3, "scale": 1, "border": "BORDER_REFLECT_101", "threshold": None},
                 candidate_count=3, representative_rule="median_score_then_capture_order",
                 quality_policy="not_assessed", approach_steps=0, error=None,
@@ -256,16 +368,22 @@ class ScanThread(QThread):
                 raise RuntimeError("运动设备忙，无法取得扫描控制权")
             self.control_owned = True
             snapshot = self.request("control", self.control.request_position, 2)["position"]
-            check_fine_scan(config, snapshot)
+            if xy_scan:
+                check_xy_focus(config.get("focus_source"), snapshot)
+                check_xy_plan_position(plan, snapshot, position["xy_connection_id"])
+                if snapshot["view_context_id"] != position["view_context_id"]:
+                    raise ValueError("XY 起始视野已改变，请重新确认固定 Z")
+            else:
+                check_fine_scan(config, snapshot)
             if (not snapshot["z_position_valid"] or not snapshot["z_reference_confirmed"]
                     or any(snapshot[key] != position[key] for key in ("connection_id", "z_reference_id", "view_context_id",
                         "pulses_per_rev", "lead_mm", "gear_ratio", "full_steps_per_rev"))):
                 raise ValueError("Z 参考或视野已改变，请重新确认扫描范围")
             allowed = snapshot["allowed_z_range"]
-            if allowed is None or any(not allowed[0] <= value <= allowed[1]
-                                      for value in (snapshot["z_command_steps"], plan["a_steps"], plan["b_steps"])):
+            if not xy_scan and (allowed is None or any(not allowed[0] <= value <= allowed[1]
+                                      for value in (snapshot["z_command_steps"], plan["a_steps"], plan["b_steps"]))):
                 raise ValueError("当前位置、A 或 B 超出已手动确认的允许范围")
-            if abs(snapshot["z_command_steps"] - plan["a_steps"]) > MAX_Z_MOVE_STEPS:
+            if not xy_scan and abs(snapshot["z_command_steps"] - plan["a_steps"]) > MAX_Z_MOVE_STEPS:
                 raise ValueError("返回起点超过单次 10000 脉冲上限")
             if self.camera.recording or self.camera.auto_capture:
                 raise ValueError("请先结束录像或自动截图，再开始 Z 扫描")
@@ -303,8 +421,13 @@ class ScanThread(QThread):
                 capture_policy="continuous_auto", freshness_method="continuous_unverified", freshness_verified=False,
                 fresh_guard_ms=capture_info["fresh_guard_ms"], fresh_guard_source="exposure_estimate",
                 fresh_guard_rule="max(200 ms, 2 * actual exposure ms)",
-                allowed_min_steps=allowed[0], allowed_max_steps=allowed[1],
+                allowed_min_steps=allowed[0] if allowed else None, allowed_max_steps=allowed[1] if allowed else None,
                 started_at=datetime.now(timezone.utc).isoformat(), status="running")
+            if xy_scan:
+                run.update(fixed_z_steps=snapshot["z_command_steps"], xy_tolerance_calibrated=False,
+                    xy_settle_calibrated=False, position_source="asi_xy_readback_with_fixed_z_command",
+                    overlap_target=0.5, overlap_verified=False, field_of_view_mm=None, optical_magnification=None)
+                check_xy_focus(config["focus_source"], self.control.position_snapshot())
             write_json(self.run_dir / "run.json", run)
             self.prepared.emit({"run": copy.deepcopy(run), "run_dir": str(self.run_dir)})
             current = snapshot["z_command_steps"]
@@ -312,21 +435,54 @@ class ScanThread(QThread):
             last_host_frame_id = -1
             for sample_id, target in enumerate(plan["targets"]):
                 self.change_state("MOVING")
-                distance = abs(target - current)
-                motion_timeout = 4 + distance / 1000 + math.ceil(distance / Z_CHUNK_STEPS)
-                if config.get("parent_selection"):
+                if not xy_scan:
+                    distance = abs(target - current)
+                    motion_timeout = 4 + distance / 1000 + math.ceil(distance / Z_CHUNK_STEPS)
+                if xy_scan:
+                    check_xy_focus(config["focus_source"], self.control.position_snapshot(), same_view=sample_id == 0)
+                    run["failed_point"] = {**target, "sample_id": sample_id, "status": "position_unconfirmed"}
+                    xy = self.control.position_snapshot().get("xy_position_mm") or {}
+                    speeds = snapshot.get("xy_speed_mm_s", {})
+                    travel = max(abs(target[axis.lower() + "_mm"] - xy.get(axis.lower() + "_mm", target[axis.lower() + "_mm"]))
+                                 / speeds[axis] for axis in ("X", "Y"))
+                    expected_motion = max(10, 1.5 * travel + 2)
+                    if expected_motion > 600:
+                        raise ValueError("预计 XY 移动超过 600 秒，请减小步长或提高速度")
+                    motion_timeout = expected_motion + 16
+                    moved = self.request("control", lambda req: self.control.request_xy_move(target["x_mm"], target["y_mm"],
+                        req, self.owner, position), motion_timeout)
+                    xy_readback = moved.get("xy_readback_mm")
+                    run["failed_point"].update(xy_readback_mm=xy_readback, motion_request_id=moved.get("wire_request_id"))
+                    if (moved.get("command") != "xy_to" or moved.get("wire_status") != "DONE"
+                            or moved.get("target_xy_mm") != {key: target[key] for key in ("x_mm", "y_mm")}
+                            or not isinstance(xy_readback, dict)):
+                        raise RuntimeError("XY 未返回匹配的 DONE 和双轴回读")
+                    for key in ("x_mm", "y_mm"):
+                        xy_units(xy_readback.get(key))
+                    deviation = {key: xy_readback[key] - target[key] for key in ("x_mm", "y_mm")}
+                    if any(abs(delta) > tolerance + 1e-10 for delta in deviation.values()):
+                        run["failed_point"].update(status="out_of_tolerance", xy_deviation_mm=deviation)
+                        raise RuntimeError("XY 回读超出本轮位置容差，停在此点等待复核")
+                    run["failed_point"]["status"] = "capture_not_committed"
+                elif config.get("parent_selection"):
                     moved = self.request("control", lambda req: self.control.request_z_move(target, req, self.owner, position), motion_timeout)
                 else:
                     moved = self.request("control", lambda req: self.control.request_z_move(target, req, self.owner), motion_timeout)
                 point_position = moved["position"]
-                if (not point_position["z_position_valid"] or point_position["z_command_steps"] != target
+                if not xy_scan:
+                    check_z_target(point_position, reference=position)
+                z_target = position["z_command_steps"] if xy_scan else target
+                if (not point_position["z_position_valid"] or point_position["z_command_steps"] != z_target
                         or point_position["z_reference_id"] != position["z_reference_id"]):
                     raise RuntimeError("运动完成结果的位置或参考不匹配")
-                current = target
+                current = z_target
                 self.change_state("SETTLING")
                 if self.cancelled.wait(settle_ms / 1000):
                     raise InterruptedError("停稳等待期间取消")
                 settled = time.monotonic_ns()
+                if xy_scan:
+                    check_xy_focus(config["focus_source"], self.control.position_snapshot(), same_view=False)
+                    check_xy_capture(self.control.position_snapshot(), point_position)
                 self.change_state("CAPTURING")
                 captured = self.request("camera", lambda req: self.camera.request_capture(req, self.owner, sample_id, self.owner), capture_timeout)
                 packets = captured.get("frames", [])
@@ -365,9 +521,9 @@ class ScanThread(QThread):
                     candidates.append({**info, "score": score})
                 index = sorted(range(3), key=lambda i: (scores[i], i))[1]
                 record = {"run_id": self.owner, "sample_id": sample_id, "request_id": captured["request_id"],
-                    "z_reference_id": position["z_reference_id"], "target_steps": target,
+                    "z_reference_id": position["z_reference_id"], "target_steps": z_target,
                     "acknowledged_steps": current, "position_source": "acknowledged_command_steps",
-                    "estimated_z_um": target * position["lead_mm"] * 1000 / position["pulses_per_rev"] / position["gear_ratio"],
+                    "estimated_z_um": z_target * position["lead_mm"] * 1000 / position["pulses_per_rev"] / position["gear_ratio"],
                     "motion_finished_monotonic_ns": moved["finished_monotonic_ns"],
                     "settled_monotonic_ns": settled, "roi": config.get("roi"),
                     "representative_index": index, "focus_score": scores[index], "candidates": candidates,
@@ -376,9 +532,23 @@ class ScanThread(QThread):
                     "quality_status": "not_assessed", "freshness_method": captured["freshness_method"],
                     "freshness_verified": False, "fresh_guard_ms": run["fresh_guard_ms"],
                     "fresh_guard_source": "exposure_estimate"}
+                if xy_scan:
+                    latest = self.request("control", self.control.request_position, 2)["position"]
+                    check_xy_focus(config["focus_source"], latest, same_view=False)
+                    check_xy_capture(latest, point_position)
+                    record.update(scan_kind="xy", row=target["row"], column=target["column"],
+                        acquisition_order=target["acquisition_order"],
+                        xy_target_mm={key: target[key] for key in ("x_mm", "y_mm")}, xy_readback_mm=xy_readback,
+                        xy_deviation_mm=deviation, xy_tolerance_mm=tolerance, xy_position_status="within_tolerance",
+                        motion_request_id=moved.get("wire_request_id"), xy_connection_id=position["xy_connection_id"],
+                        xy_source=position["xy_source"], xy_read_time=point_position.get("xy_read_time"),
+                        position_source="asi_xy_readback_with_fixed_z_command")
+                else:
+                    check_z_target(self.control.position_snapshot(), z_target, position)
                 self.change_state("SAVING")
                 record = commit_sample(self.run_dir, packets[index]["frame"], record)
                 committed += 1
+                run.pop("failed_point", None)
                 run["committed_count"] = committed
                 self.publish_sample(record, packets[index]["frame"])
                 del packets, captured, packet, frame
@@ -397,6 +567,10 @@ class ScanThread(QThread):
                    or (self.camera_owned and self.camera.camera_busy)) and time.monotonic() < deadline:
                 time.sleep(0.02)
             if run is not None:
+                if xy_scan and run.get("failed_point") is not None:
+                    run["failed_point"]["error"] = error
+                    if self.last_motion_result:
+                        run["failed_point"]["motion_result"] = self.last_motion_result
                 # JSONL 可能已提交而 run.json 更新失败；最终计数只认完整行。
                 try:
                     recovered, records, issues = read_run(self.run_dir, verify_images=False)
@@ -445,6 +619,7 @@ class ScanThread(QThread):
                         error = (error or "") + f"；收尾状态保存失败：{exception}"
             self.state_changed.emit(status.upper())
             self.task_result.emit({"run_id": self.owner, "status": status, "error": error,
+                "scan_kind": "xy" if xy_scan else "z", "failed_point": run.get("failed_point") if run else None,
                 "cleanup_error": cleanup_error, "committed_count": committed,
                 "run_dir": str(self.run_dir) if self.run_dir else None})
 

@@ -37,6 +37,8 @@ def roi_from_drag(start, end, view_size, image_size, display_size=None):
 
 
 def run_group(run):
+    if run.get("scan_kind") == "xy":
+        return "xy:" + run["run_id"]
     identity = [run.get(key) for key in ("connection_id", "z_reference_id", "view_context_id")]
     scale = [run.get(key) for key in ("pulses_per_rev", "lead_mm", "gear_ratio", "full_steps_per_rev")]
     if (any(not isinstance(v, str) or not v for v in identity)
@@ -286,6 +288,85 @@ class FocusCurve(QWidget):
                 event.accept()
 
 
+class XYRouteView(FocusCurve):
+    """XY 路线/已提交图块；沿用图集事件，不把固定 Z 画成清晰度曲线。"""
+    def __init__(self):
+        super().__init__()
+        self.targets = []
+        self.failed_point = None
+        self.setFixedHeight(174)
+
+    def plot_area(self):
+        return QRectF(53, 62, max(1, self.width() - 73), max(1, self.height() - 92))
+
+    def route_positions(self):
+        if not self.targets:
+            return []
+        area = self.plot_area()
+        xs, ys = [p["x_mm"] for p in self.targets], [p["y_mm"] for p in self.targets]
+        left, bottom = min(xs), min(ys)
+        dx, dy = max(xs) - left, max(ys) - bottom
+        return [QPointF(area.left() + (0.5 if dx == 0 else (x - left) / dx) * area.width(),
+                        area.bottom() - (0.5 if dy == 0 else (y - bottom) / dy) * area.height()) for x, y in zip(xs, ys)]
+
+    def point_positions(self):
+        points = self.route_positions()
+        return [points[r["acquisition_order"]] for r in self.records if 0 <= r["acquisition_order"] < len(points)]
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.fillRect(self.rect(), QColor("#f5faff" if self.active else "#f5f5f5"))
+        painter.setPen(QPen(QColor("#236ca4"), 1))
+        painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+        painter.drawText(QRectF(7, 3, max(1, self.width() - 14), 53), Qt.TextWordWrap, self.caption)
+        points = self.route_positions()
+        saved = {r["acquisition_order"]: r for r in self.records}
+        painter.setPen(QPen(QColor("#a8b5c1"), 1))
+        if points:
+            path = QPainterPath(points[0])
+            for point in points[1:]:
+                path.lineTo(point)
+            painter.drawPath(path)
+        for order, point in enumerate(points):
+            record = saved.get(order)
+            color = "#25855a" if record else "#a8b5c1"
+            if self.failed_point and self.failed_point.get("acquisition_order") == order:
+                color = "#bc3737"
+            if record and record["sample_id"] == self.selected_id:
+                color = "#d26920"
+            painter.setPen(QPen(QColor(color), 1))
+            painter.setBrush(QColor(color))
+            painter.drawEllipse(point, 4, 4)
+            if len(points) <= 64:
+                painter.drawText(QRectF(point.x() - 18, point.y() - 20, 36, 18), Qt.AlignCenter, str(order + 1))
+        area = self.plot_area()
+        painter.setPen(QColor("#46515f"))
+        painter.drawText(QRectF(2, 62, 45, 30), Qt.AlignCenter, "Y+ ↑")
+        painter.drawText(QRectF(area.left(), area.bottom() + 7, area.width(), 22), Qt.AlignCenter,
+                         "X+ → · 编号为拍摄顺序 · 绿色已提交")
+        if not points:
+            painter.drawText(area, Qt.AlignCenter, "尚无路线")
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            return
+        if not self.active:
+            self.activated.emit(self.run_id)
+            return
+        points = self.point_positions()
+        if points:
+            index = min(range(len(points)), key=lambda i: (points[i].x() - event.x()) ** 2 + (points[i].y() - event.y()) ** 2)
+            if (points[index].x() - event.x()) ** 2 + (points[index].y() - event.y()) ** 2 <= 144:
+                self.point_selected.emit(self.records[index]["sample_id"])
+
+    def mouseMoveEvent(self, event):
+        pass
+
+    def wheelEvent(self, event):
+        pass
+
+
 class ScanPanel(QWidget):
     selection_changed = pyqtSignal()
     PAGE_SIZE = 48
@@ -432,7 +513,10 @@ class ScanPanel(QWidget):
         if self.closing or run_id in self.runs:
             return False
         records = {r["sample_id"]: copy.deepcopy(r) for r in payload.get("records", [])}
-        curve = FocusCurve()
+        curve = XYRouteView() if run.get("scan_kind") == "xy" else FocusCurve()
+        if isinstance(curve, XYRouteView):
+            curve.targets = copy.deepcopy(run.get("targets", []))
+            curve.failed_point = run.get("failed_point")
         curve.run_id, curve.records = run_id, list(records.values())
         curve.active = False
         curve.activated.connect(self.activate_run)
@@ -479,6 +563,10 @@ class ScanPanel(QWidget):
         entry["curve"].caption = (f"{short_id} {name} · {state} · {len(entry['records'])}/{count} 点\n"
             f"{run.get('focus_algorithm', 'Tenengrad')} · {exposure} · 增益 {run.get('gain_readback_percent', '—')}% · "
             f"间隔 {run.get('interval_steps', '—')} 脉冲 · {roi}")
+        if run.get("scan_kind") == "xy":
+            entry["curve"].caption = (f"{short_id} {name} · XY 蛇形 · {state} · {len(entry['records'])}/{count} 张\n"
+                f"{run.get('rows')} 行 × {run.get('columns')} 列 · 固定 Z {run.get('fixed_z_steps')} 脉冲 · {exposure}")
+            entry["curve"].failed_point = run.get("failed_point")
         entry["curve"].setToolTip(entry["curve"].caption + f"\n{run_id}\n{entry['run_dir']}\n"
             + "\n".join(entry["issues"]) + "\n滚轮缩放，中键拖动；单击不发运动")
         entry["curve"].update()
@@ -491,7 +579,8 @@ class ScanPanel(QWidget):
             for group in groups:
                 count = sum(entry["group"] == group for entry in self.runs.values())
                 run = next(entry["run"] for entry in self.runs.values() if entry["group"] == group)
-                name = (f"参考 {run['z_reference_id'][:8]} · 视野 {run['view_context_id'][:6]}"
+                name = (f"XY 蛇形 · {run['run_id']}" if group.startswith("xy:") else
+                        f"参考 {run['z_reference_id'][:8]} · 视野 {run['view_context_id'][:6]}"
                         if not group.startswith("unknown:") else f"参考未完整记录 · {run['run_id']}")
                 self.group_box.addItem(f"{name} · {count} 次", group)
             if current in groups:
@@ -524,6 +613,9 @@ class ScanPanel(QWidget):
         self.history_image.setText("点击曲线点或缩略图查看")
         self.description.setText("未选择采样点")
         entry = self.runs[run_id]
+        is_xy = entry["run"].get("scan_kind") == "xy"
+        self.mode_box.setEnabled(not is_xy)
+        self.curve_action.setVisible(not is_xy)
         self.records, self.curve = entry["records"], entry["curve"]
         self.target_count = entry["run"].get("target_count", len(self.records))
         for rid, other in self.runs.items():
@@ -540,6 +632,8 @@ class ScanPanel(QWidget):
 
     def set_view(self, limits, automatic=False):
         group = self.group_box.currentData()
+        if isinstance(group, str) and group.startswith("xy:"):
+            return
         entries = [self.runs[rid] for rid in self.run_order if self.runs[rid]["group"] == group]
         if not entries:
             return
@@ -565,7 +659,7 @@ class ScanPanel(QWidget):
             entry["curve"].drag = None
 
     def set_interval(self, interval):
-        if self.active_run_id is None:
+        if self.active_run_id is None or self.runs[self.active_run_id]["run"].get("scan_kind") == "xy":
             return
         self.selected_interval = tuple(sorted(interval)) if interval is not None else None
         self.curve.interval = self.selected_interval
@@ -612,8 +706,9 @@ class ScanPanel(QWidget):
                 sample_id = record["sample_id"]
                 key = (self.active_run_id, sample_id)
                 bad = record.get("image_status", "ok") != "ok"
-                item = QListWidgetItem(self.thumbnail_cache.get(key, QIcon()),
-                    f"{'! ' if bad else ''}{sample_id + 1} · Z {record['target_steps']:+d}")
+                label = (f"R{record['row'] + 1} C{record['column'] + 1}" if record.get("scan_kind") == "xy"
+                         else f"Z {record['target_steps']:+d}")
+                item = QListWidgetItem(self.thumbnail_cache.get(key, QIcon()), f"{'! ' if bad else ''}{sample_id + 1} · {label}")
                 item.setData(Qt.UserRole, key)
                 item.setToolTip(f"分数 {record['focus_score']:.4f}\n{record.get('image_error', '')}\n{record.get('image_path', '')}")
                 self.thumbnails.addItem(item)
@@ -650,6 +745,8 @@ class ScanPanel(QWidget):
         entry = self.runs.get(result["run_id"])
         if entry:
             entry["run"].update(status=result["status"], committed_count=result["committed_count"], error=result.get("error"))
+            if "failed_point" in result:
+                entry["run"]["failed_point"] = result["failed_point"]
             entry["live"] = False
             self.update_caption(result["run_id"])
 
@@ -693,6 +790,10 @@ class ScanPanel(QWidget):
         self.description.setText(f"采集记录 {sample_id + 1}：Z {record['target_steps']:+d} 脉冲{estimate}；"
             f"{run.get('focus_algorithm', 'Tenengrad')} {record['focus_score']:.4f}\n"
             f"曝光 {exposure} · 增益 {gain}% · 采集 {captured} · {quality}")
+        if run.get("scan_kind") == "xy":
+            target, actual = record["xy_target_mm"], record["xy_readback_mm"]
+            self.description.setText(f"拍摄 {sample_id + 1} · 行 {record['row'] + 1} 列 {record['column'] + 1} · 已提交\n"
+                f"目标 ({target['x_mm']:.4f}, {target['y_mm']:.4f}) → 回读 ({actual['x_mm']:.4f}, {actual['y_mm']:.4f}) mm")
         self.description.setToolTip(self.description.text() + f"\nRun：{run_id}\nROI：{run.get('roi')}\n"
             f"曝光：{run.get('exposure_readback_us')} μs；增益：{run.get('gain_readback_percent')}%\n"
             f"Run 开始：{run.get('started_at', run.get('created_at', '未记录'))}\n"
@@ -700,6 +801,8 @@ class ScanPanel(QWidget):
             f"采集方式：{run.get('freshness_method', '未记录')}；时序验证：{run.get('freshness_verified', '未记录')}\n"
             f"停稳单调时刻：{record.get('settled_monotonic_ns', '未记录')} ns\n"
             f"图像状态：{record.get('image_status', 'ok')} {record.get('image_error', '')}")
+        self.description.setToolTip(self.description.toolTip() + f"\n文件：{record.get('image_path')}\n"
+            f"运动请求：{record.get('motion_request_id', '未记录')}\n固定 Z：{record.get('target_steps')} 脉冲")
         self.image_generation += 1
         self.history_frame = None
         self.history_image.clear()

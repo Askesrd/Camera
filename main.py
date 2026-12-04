@@ -23,23 +23,27 @@ from Laplacian import LaplacianThread
 from Control import (
     ControlThread, MAX_XY_MOVE_MM, MAX_Z_MOVE_STEPS, check_z_target,
 )
-from Scan import ScanThread, make_scan_plan, point_target, make_fine_source, check_fine_scan
-from ScanView import ScanPanel, roi_from_drag
+from Scan import (ScanThread, make_scan_plan, point_target, make_fine_source, check_fine_scan,
+                  best_focus_point, make_xy_focus, check_xy_focus, make_xy_plan, check_xy_plan_position)
+from ScanView import ScanPanel, XYRouteView, roi_from_drag
 
 
 SETTINGS_PATH = Path(__file__).with_name("settings.json")
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, mode, xy_port="", z_port="", offline=False):
+    def __init__(self, mode, xy_port="", z_port="", offline=False, xy_backend="asi"):
         super().__init__()
         self.offline = offline
         self.camera_thread = CameraThread(mode)
         self.laplacian_thread = LaplacianThread()
-        self.control_thread = ControlThread(xy_port, z_port)
+        self.control_thread = ControlThread(xy_port, z_port, xy_backend)
         self.scan_thread = ScanThread(self.control_thread, self.camera_thread)
         self.scan_active = False
         self.fine_scan_source = None
+        self.xy_focus_source = None
+        self.xy_preview_plan = None
+        self.xy_route_dialog = None
         self.workers_stopping = False
         self.camera_diagnostic_data = {}
         self.current_frame = None
@@ -231,6 +235,9 @@ class MainWindow(QMainWindow):
                 distance_grid.addWidget(button, row, column)
                 self.motion_buttons.append((button, axis))
         xy_layout.addLayout(distance_grid)
+        self.btn_xy_check = QPushButton("重新核对 / 重连 XY")
+        self.btn_xy_check.clicked.connect(lambda: self.control_thread.send_command("xy_check", "XY"))
+        xy_layout.addWidget(self.btn_xy_check)
         controls.addWidget(xy_group)
 
         # Z 保留原来的步数和短段长按，不换算成毫米。
@@ -365,6 +372,57 @@ class MainWindow(QMainWindow):
             self.sample_name, self.scan_output, self.btn_scan_output, self.btn_roi,
             self.btn_full_roi, self.btn_clear_fine]
         controls.addWidget(scan_group)
+
+        xy_scan_group = QGroupBox("固定 Z · XY 蛇形采集")
+        xy_scan_grid = QGridLayout(xy_scan_group)
+        self.xy_scan_boxes = {}
+        for row, (key, title, default) in enumerate((
+                ("x_min_mm", "X 最小", 0), ("x_max_mm", "X 最大", 0),
+                ("y_min_mm", "Y 最小", 0), ("y_max_mm", "Y 最大", 0),
+                ("x_step_mm", "X 步长", 0.1), ("y_step_mm", "Y 步长", 0.1),
+                ("xy_tolerance_mm", "位置容差", 0))):
+            box = QDoubleSpinBox()
+            box.setDecimals(4)
+            box.setRange(0.0001 if "step" in key else (0 if "tolerance" in key else -214748.3648),
+                         1 if "tolerance" in key else (10 if "step" in key else 214748.3647))
+            box.setValue(default)
+            box.setSingleStep(0.0001 if "tolerance" in key else 0.1)
+            box.setSuffix(" mm")
+            box.setKeyboardTracking(False)
+            box.valueChanged.connect(self.clear_xy_preview)
+            self.xy_scan_boxes[key] = box
+            xy_scan_grid.addWidget(QLabel(title), row, 0)
+            xy_scan_grid.addWidget(box, row, 1)
+        self.xy_scan_boxes["xy_tolerance_mm"].setToolTip("需按实机回读表现设置；0 表示严格相等，不是已标定精度")
+        self.xy_settle = QSpinBox()
+        self.xy_settle.setRange(0, 60000)
+        self.xy_settle.setValue(200)
+        self.xy_settle.setSuffix(" ms")
+        self.xy_settle.valueChanged.connect(self.clear_xy_preview)
+        xy_scan_grid.addWidget(QLabel("停稳等待"), 7, 0)
+        xy_scan_grid.addWidget(self.xy_settle, 7, 1)
+        self.btn_xy_best = QPushButton("选择本轮 Z 最高分点")
+        self.btn_xy_best.setToolTip("只选中有效最高分点；再点“返回此位置”才移动")
+        self.btn_xy_best.clicked.connect(self.select_best_z)
+        self.btn_xy_focus = QPushButton("确认当前 Z 固定")
+        self.btn_xy_focus.clicked.connect(self.confirm_fixed_z)
+        self.xy_focus_label = QLabel("先 Z 扫描 → 选择最高分点 → 回位 → 确认固定 Z")
+        self.xy_focus_label.setWordWrap(True)
+        self.xy_focus_label.setTextFormat(Qt.PlainText)
+        xy_scan_grid.addWidget(self.btn_xy_best, 8, 0, 1, 2)
+        xy_scan_grid.addWidget(self.btn_xy_focus, 9, 0, 1, 2)
+        xy_scan_grid.addWidget(self.xy_focus_label, 10, 0, 1, 2)
+        self.btn_xy_preview = QPushButton("预览 XY 路线")
+        self.btn_xy_preview.clicked.connect(self.preview_xy_route)
+        self.xy_range_confirm = QCheckBox("已确认区域、路径和本轮容差")
+        self.xy_range_confirm.setToolTip("矩形内及到首点路径须可用；容差和停稳是试采设置，待实测")
+        self.xy_range_confirm.toggled.connect(self.update_xy_controls)
+        self.btn_xy_scan = QPushButton("开始 XY 蛇形采集")
+        self.btn_xy_scan.clicked.connect(self.start_xy_scan)
+        xy_scan_grid.addWidget(self.btn_xy_preview, 11, 0, 1, 2)
+        xy_scan_grid.addWidget(self.xy_range_confirm, 12, 0, 1, 2)
+        xy_scan_grid.addWidget(self.btn_xy_scan, 13, 0, 1, 2)
+        controls.addWidget(xy_scan_group)
 
         self.btn_position = QPushButton("刷新 XY 位置")
         self.btn_position.clicked.connect(lambda: self.control_thread.send_command("position"))
@@ -614,7 +672,11 @@ class MainWindow(QMainWindow):
             amount.setEnabled(not busy and manual)
         for speed in self.speed_inputs.values():
             speed.setEnabled(self.xy_ready and not busy and manual)
+        self.btn_position.setEnabled(self.z_snapshot.get("xy_can_query", self.xy_ready)
+                                     and not busy and manual and not self.closing)
         z_idle = self.z_ready and not busy and manual
+        self.btn_xy_check.setEnabled(not self.offline and not self.closing and not busy and manual
+                                     and bool(self.control_thread.xy_port))
         valid = self.z_snapshot.get("z_position_valid", False)
         for button in self.z_reference_buttons:
             button.setEnabled(z_idle and valid)
@@ -653,6 +715,143 @@ class MainWindow(QMainWindow):
                  and not self.control_busy and not self.camera_locked)
         self.btn_scan.setEnabled(idle and ready and plan_ok)
         self.update_record_actions()
+        self.update_xy_controls()
+
+    def clear_xy_preview(self, *args):
+        self.xy_preview_plan = None
+        if hasattr(self, "xy_range_confirm"):
+            self.xy_range_confirm.setChecked(False)
+            self.update_xy_controls()
+
+    def xy_plan_from_inputs(self):
+        return make_xy_plan(*(self.xy_scan_boxes[key].value() for key in
+            ("x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm", "x_step_mm", "y_step_mm")),
+            self.camera_diagnostic_data.get("width", 0), self.camera_diagnostic_data.get("height", 0), self.roi)
+
+    def update_xy_controls(self, *args):
+        idle = not self.scan_active and not self.closing and not self.offline
+        for widget in (*self.xy_scan_boxes.values(), self.xy_settle):
+            widget.setEnabled(idle)
+        self.btn_xy_preview.setEnabled(idle and bool(self.camera_diagnostic_data.get("width")))
+        self.xy_range_confirm.setEnabled(idle and self.xy_preview_plan is not None)
+        active = self.scan_panel.runs.get(self.scan_panel.active_run_id)
+        z_selected = bool(active and active["run"].get("scan_kind", "z") == "z")
+        self.btn_xy_best.setEnabled(idle and z_selected and not self.control_busy)
+        self.btn_xy_focus.setEnabled(idle and z_selected and not self.control_busy and not self.camera_locked)
+        if self.scan_active and self.scan_thread.task_kind == "xy_scan":
+            self.btn_xy_scan.setEnabled(False)
+            fixed = (self.xy_focus_source or {}).get("target_steps", "未确认")
+            self.xy_focus_label.setText(f"本轮固定 Z：{fixed} 脉冲 · XY 采集中")
+            return
+        ready = False
+        focus_text = ""
+        try:
+            position = self.control_thread.position_snapshot()
+            check_xy_focus(self.xy_focus_source, position)
+            focus_text = f"已确认固定 Z：{self.xy_focus_source['target_steps']:+d} 脉冲\n"
+            if self.xy_preview_plan is None:
+                raise ValueError("请先预览 XY 路线")
+            if self.xy_preview_plan != self.xy_plan_from_inputs():
+                raise ValueError("参数已改变，请重新预览路线")
+            check_xy_plan_position(self.xy_preview_plan, position, position["xy_connection_id"])
+            ready = (self.xy_range_confirm.isChecked() and not self.control_busy and not self.camera_locked
+                     and position["control_owner"] == "manual" and self.exposure_connected and self.gain_connected)
+            self.xy_focus_label.setText(f"已确认固定 Z：{self.xy_focus_source['target_steps']:+d} 脉冲\n"
+                                       f"{self.xy_preview_plan['rows']} 行 × {self.xy_preview_plan['columns']} 列")
+        except (ValueError, KeyError, TypeError) as error:
+            self.xy_focus_label.setText(focus_text + str(error))
+        self.btn_xy_scan.setEnabled(idle and ready)
+
+    def select_best_z(self):
+        try:
+            entry, _ = self.record_action_context()
+            record = best_focus_point(entry["run"], entry["records"].values())
+            self.scan_panel.select_point(record["sample_id"])
+            self.scan_status.setText(f"已选择本轮最高分点：Z {record['target_steps']:+d}；点击“返回此位置”才移动")
+        except (ValueError, KeyError, TypeError) as error:
+            self.scan_status.setText("最高分点未选择：" + str(error))
+
+    def confirm_fixed_z(self):
+        try:
+            entry, position = self.record_action_context()
+            source = make_xy_focus(entry["run"], entry["records"].values(), position)
+            selected = self.scan_panel.selected_sample_id
+            if selected != source["sample_id"]:
+                raise ValueError("请先显式选择本轮最高分点并核对当前画面")
+            self.xy_focus_source = source
+            self.xy_focus_label.setToolTip(f"来源：{source['run_id']}\n点号：{source['sample_id']}\n最高分：{source['focus_score']}")
+            self.scan_status.setText(f"已确认 Z {source['target_steps']:+d} 固定；XY 采集中不发送 Z 运动")
+        except (ValueError, KeyError, TypeError) as error:
+            self.xy_focus_source = None
+            self.scan_status.setText("固定 Z 未确认：" + str(error))
+        self.update_xy_controls()
+
+    def preview_xy_route(self):
+        try:
+            plan = self.xy_plan_from_inputs()
+        except (ValueError, KeyError, TypeError) as error:
+            self.scan_status.setText("XY 路线无效：" + str(error))
+            return
+        self.xy_preview_plan = copy.deepcopy(plan)
+        self.xy_range_confirm.setChecked(False)
+        if self.xy_route_dialog is not None:
+            self.xy_route_dialog.close()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("XY 蛇形路线预览（不移动）")
+        dialog.resize(620, 420)
+        layout = QVBoxLayout(dialog)
+        summary = QLabel(f"{plan['rows']} 行 × {plan['columns']} 列，共 {plan['target_count']} 张\n"
+            f"X {plan['x_min_mm']:.4f}…{plan['x_max_mm']:.4f} mm，步长 {plan['x_step_mm']:.4f} mm\n"
+            f"Y {plan['y_min_mm']:.4f}…{plan['y_max_mm']:.4f} mm，步长 {plan['y_step_mm']:.4f} mm\n"
+            "列号按 X 从小到大，行号按 Y 从小到大；换行时反向拍摄。\n"
+            "步长须按实际视野设置以试采约一半重叠；尚未进行视野标定。")
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        route = XYRouteView()
+        route.setFixedHeight(240)
+        route.targets = copy.deepcopy(plan["targets"])
+        route.caption = "蛇形路线 · 数字为拍摄顺序 · 灰色为计划点"
+        layout.addWidget(route)
+        close = QDialogButtonBox(QDialogButtonBox.Close)
+        close.button(QDialogButtonBox.Close).setText("关闭")
+        close.rejected.connect(dialog.close)
+        layout.addWidget(close)
+        self.xy_route_dialog = dialog
+        dialog.show()
+        self.update_xy_controls()
+
+    def start_xy_scan(self):
+        if self.scan_active or self.closing or self.offline:
+            return
+        try:
+            plan = self.xy_plan_from_inputs()
+            if plan != self.xy_preview_plan or not self.xy_range_confirm.isChecked():
+                raise ValueError("请先预览路线并确认区域、路径和位置容差")
+            position = self.control_thread.position_snapshot()
+            check_xy_focus(self.xy_focus_source, position)
+            check_xy_plan_position(plan, position, position["xy_connection_id"])
+            if not self.scan_output.text().strip():
+                raise ValueError("请先选择输出目录")
+            config = {key: box.value() for key, box in self.xy_scan_boxes.items()}
+            config.update(position=position, focus_source=copy.deepcopy(self.xy_focus_source), range_confirmed=True,
+                settle_ms=self.xy_settle.value(), width=self.camera_diagnostic_data.get("width", 0),
+                height=self.camera_diagnostic_data.get("height", 0), roi=copy.deepcopy(self.roi),
+                mode=self.camera_thread.mode, sample_name=self.sample_name.text().strip(),
+                output_dir=self.scan_output.text().strip(), exposure_us=round(self.exposure_box.value() * 1000),
+                gain_percent=self.gain_box.value())
+            if not self.scan_thread.configure(config, "xy_scan"):
+                raise ValueError("上一次任务尚未收尾")
+        except (ValueError, KeyError, TypeError) as error:
+            self.scan_status.setText("XY 采集未开始：" + str(error))
+            return
+        if self.xy_route_dialog is not None:
+            self.xy_route_dialog.close()
+        self.btn_roi.setChecked(False)
+        self.scan_active = True
+        self.on_capture_lock(self.camera_locked)
+        self.update_controls(self.control_busy)
+        self.scan_status.setText("XY 采集：正在预检，尚未移动")
+        self.scan_thread.start()
 
     def record_action_context(self):
         if self.offline or self.closing:
@@ -666,6 +865,8 @@ class MainWindow(QMainWindow):
         entry = self.scan_panel.runs.get(self.scan_panel.active_run_id)
         if entry is None:
             raise ValueError("请先选择扫描曲线")
+        if entry["run"].get("scan_kind", "z") != "z":
+            raise ValueError("XY 图块只供查看和导出；Z 回位请选择 Z 扫描曲线")
         check_z_target(position, reference=entry["run"])
         return entry, position
 
@@ -833,7 +1034,8 @@ class MainWindow(QMainWindow):
         names = {"PREPARING": "预检", "MOVING": "移动", "SETTLING": "停稳等待",
                  "CAPTURING": "采集三帧", "PROCESSING": "评分选图", "SAVING": "保存本点",
                  "COMPLETED": "完成", "CANCELLED": "已取消", "FAILED": "失败"}
-        self.scan_status.setText(("回位：" if self.scan_thread.task_kind == "revisit" else "扫描：") + names.get(state, state))
+        title = {"revisit": "回位：", "xy_scan": "XY 采集："}.get(self.scan_thread.task_kind, "扫描：")
+        self.scan_status.setText(title + names.get(state, state))
 
     def on_scan_prepared(self, payload):
         self.scan_panel.begin_run(payload)
@@ -855,7 +1057,8 @@ class MainWindow(QMainWindow):
             return
         self.scan_panel.finish_run(result)
         name = {"completed": "完成", "cancelled": "已取消", "failed": "失败"}[result["status"]]
-        self.scan_status.setText(f"扫描{name}，已保存 {result['committed_count']} 点\n"
+        title = "XY 采集" if result.get("scan_kind") == "xy" else "扫描"
+        self.scan_status.setText(f"{title}{name}，已保存 {result['committed_count']} 点\n"
             + (result.get("cleanup_error") or result.get("error") or "结束后停留在终点，未自动回位"))
         self.scan_status.setToolTip(result.get("run_dir") or "未创建 Run")
 
@@ -1009,6 +1212,7 @@ def choose_settings():
     layout = QVBoxLayout(dialog)
     note = QLabel(
         "XY 使用 ASI MS-2000，输入距离（mm）；Z 使用 Arduino，输入步数。\n"
+        "XY 可选 G474 v1 转发或 PC 直连 ASI，一次只连接一种链路。\n"
         "两套单位暂不统一，请分别选择串口，不可选同一个。\n"
         "XY 初始沿用 ASI 当前速度，可分别设置 X/Y 速度（mm/s）。\n"
         "XY 八方向长按移动，松开停止；单次限 5 秒或每轴 5 mm。\n"
@@ -1034,12 +1238,21 @@ def choose_settings():
         if isinstance(saved.get(key), str):
             box.setCurrentText(saved[key])
     form.addRow("相机模式", mode_box)
-    form.addRow("XY · ASI 串口", xy_box)
+    form.addRow("XY · G474 / ASI 串口", xy_box)
     form.addRow("Z · Arduino 串口", z_box)
+    backend_box = QComboBox()
+    backend_box.setObjectName("xyBackend")
+    backend_box.addItem("G474 v1 → ASI（XY 迁移）", "g474")
+    backend_box.addItem("PC 直连 ASI（兼容方式）", "asi")
+    # 旧设置中的 ASI 串口继续显式显示为直连，避免静默切换物理链路。
+    old_port = saved.get("xy_port")
+    backend = saved.get("xy_backend", "asi" if isinstance(old_port, str) and old_port.strip() else "g474")
+    backend_box.setCurrentIndex(max(0, backend_box.findData(backend)))
+    form.addRow("XY 连接方式", backend_box)
     layout.addLayout(form)
     offline_box = QCheckBox("离线浏览（不连接相机与串口）")
     offline_box.setObjectName("offlineBrowse")
-    offline_box.toggled.connect(lambda checked: [box.setEnabled(not checked) for box in (mode_box, xy_box, z_box)])
+    offline_box.toggled.connect(lambda checked: [box.setEnabled(not checked) for box in (mode_box, xy_box, z_box, backend_box)])
     layout.addWidget(offline_box)
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     buttons.button(QDialogButtonBox.Ok).setText("启动")
@@ -1050,7 +1263,7 @@ def choose_settings():
     while dialog.exec_() == QDialog.Accepted:
         if offline_box.isChecked():
             # 离线进入不改写已经记住的串口，也不把它们传给设备。
-            return mode_box.currentIndex(), "", "", True
+            return mode_box.currentIndex(), "", "", True, backend_box.currentData()
         xy_port = xy_box.currentText().strip().upper()
         z_port = z_box.currentText().strip().upper()
         if xy_port and xy_port == z_port:
@@ -1058,12 +1271,13 @@ def choose_settings():
             continue
         try:
             SETTINGS_PATH.write_text(
-                json.dumps({"xy_port": xy_port, "z_port": z_port}, ensure_ascii=False, indent=2),
+                json.dumps({**saved, "xy_port": xy_port, "z_port": z_port,
+                            "xy_backend": backend_box.currentData()}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except OSError as e:
             QMessageBox.warning(dialog, "设置未保存", f"本次仍可启动，但无法记住串口号：{e}")
-        return mode_box.currentIndex(), xy_port, z_port, False
+        return mode_box.currentIndex(), xy_port, z_port, False, backend_box.currentData()
     return None
 
 

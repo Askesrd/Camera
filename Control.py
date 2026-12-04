@@ -1,28 +1,26 @@
 # Control.py
-# 统一管理 ASI 的 X/Y 和 Arduino 的 Z，负责手动移动与长按移动。
+# 统一管理 G474/直连 ASI 的 X/Y 和 Arduino 的 Z，负责手动移动与长按移动。
 # XY 仍然使用 mm，Z 仍然使用步数；两套串口协议分别处理
 
 import math
 import queue
-import re
 import threading
 import time
 import uuid
 
 import serial
+import ASI
+import G474
+from ASI import (XY_UNITS_PER_MM, MAX_XY_MOVE_MM, XY_MOVE_TIMEOUT, XY_MAX_TIMEOUT, JOG_MAX_SECONDS, xy_units)
+from G474 import parse_xy_reply
 from PyQt5.QtCore import QThread, pyqtSignal
 
 
 BAUDRATE = 115200
-XY_UNITS_PER_MM = 10000
 Z_CHUNK_STEPS = 50      # 固件不能中途停止，因此每次只发送 50 步
-MAX_XY_MOVE_MM = 10.0
 MAX_Z_MOVE_STEPS = 10000
-XY_MOVE_TIMEOUT = 10.0
-XY_MAX_TIMEOUT = 600.0
 Z_PULSES_PER_REV = 3200  # 用户已确认的驱动器档位
 Z_LEAD_MM = 4.0         # 1204、1:1 传动下的理论换算，不是位移标定
-JOG_MAX_SECONDS = 5.0   # 一次长按的上限；到达后需松开重新按
 JOG_MAX_XY_MM = 5.0     # XY 长按一次只发一条 R，各参与轴最多走 5 mm
 JOG_MAX_Z_STEPS = 2000
 JOG_HEARTBEAT_TIMEOUT = 0.4  # GUI 卡住时，XY 发 HALT，Z 不再发送下一段
@@ -65,8 +63,25 @@ class ControlThread(QThread):
     position_ready = pyqtSignal(object)
     result_ready = pyqtSignal(object)
 
-    def __init__(self, xy_port="", z_port=""):
+    def __init__(self, xy_port="", z_port="", xy_backend="asi"):
         super().__init__()
+        if xy_backend not in ("asi", "g474"):
+            raise ValueError("未知的 XY 连接方式")
+        self.xy_backend = xy_backend
+        self.xy_driver = {"asi": ASI, "g474": G474}[xy_backend]
+        self.xy_session = None
+        self.xy_sequence = 0
+        self.xy_rx = bytearray()
+        self.xy_discard = False
+        self.xy_tx_uncertain = False
+        self.xy_checked = False
+        self.xy_protocol_ready = False
+        self.xy_motion_locked = False
+        self.xy_ready = False
+        self.xy_position_mm = None
+        self.xy_read_time = None
+        self.xy_motion_result = {}
+        self.xy_connection_id = uuid.uuid4().hex
         self.xy_port = xy_port.strip().upper()
         self.z_port = z_port.strip().upper()
         self.xy_ser = None
@@ -110,7 +125,8 @@ class ControlThread(QThread):
                         or any(v not in (-1, 0, 1) for v in value) or value == (0, 0)):
                     return False
             elif command == "speed":
-                if axis not in ("X", "Y") or not math.isfinite(value) or not 0 < value <= 100:
+                if (axis not in ("X", "Y") or type(value) not in (int, float)
+                        or not math.isfinite(value) or not 0.00001 <= value <= 100):
                     return False
             elif command in ("move", "jog"):
                 if axis not in ("X", "Y", "Z") or not math.isfinite(value):
@@ -125,16 +141,28 @@ class ControlThread(QThread):
             elif command == "z_to":
                 if axis != "Z" or type(value) is not int or (reference is not None and not isinstance(reference, dict)):
                     return False
+            elif command == "xy_to":
+                if axis != "XY" or not isinstance(value, dict):
+                    return False
+                try:
+                    for key in ("x_mm", "y_mm"):
+                        xy_units(value[key])
+                except (ValueError, KeyError, TypeError):
+                    return False
             elif command in ("reference", "mark"):
                 if (axis != "Z" or (command == "mark" and value not in ("A", "B"))
                         or (command == "reference" and type(value) is not bool)):
                     return False
-            elif command not in ("position", "snapshot", "invalidate"):
+            elif command not in ("position", "snapshot", "invalidate", "xy_check", "xy_stop"):
                 return False
 
             port = self.z_ser if axis == "Z" else self.xy_ser
-            if command not in ("position", "snapshot", "invalidate") and (port is None or not port.is_open):
+            if command not in ("position", "snapshot", "invalidate", "xy_check") and (port is None or not port.is_open):
                 self.text_ready.emit("对应设备未连接，请在启动时选择正确串口")
+                return False
+            if (self.xy_driver.MOTION_REQUIRES_READY and axis in ("X", "Y", "XY")
+                    and command in ("move", "jog", "speed", "xy_to") and not self.xy_ready):
+                self.text_ready.emit("XY 尚未核对或结果未知，请先停止并重新核对连接")
                 return False
             if self.control_owner == "manual":
                 self.cancel_motion.clear()
@@ -168,6 +196,10 @@ class ControlThread(QThread):
     def request_z_move(self, target_steps, request_id, owner, reference=None):
         return self.send_command("z_to", "Z", target_steps, owner, request_id, reference)
 
+    def request_xy_move(self, x_mm, y_mm, request_id, owner, reference=None):
+        return self.send_command("xy_to", "XY", {"x_mm": x_mm, "y_mm": y_mm,
+            "xy_connection_id": reference.get("xy_connection_id") if reference else None}, owner, request_id)
+
     def request_position(self, request_id):
         return self.send_command("snapshot", request_id=request_id)
 
@@ -188,6 +220,14 @@ class ControlThread(QThread):
                 "position_source": "acknowledged_command_steps",
                 "view_context_id": self.view_context_id,
                 "state_monotonic_ns": time.monotonic_ns(),
+                "xy_backend": self.xy_backend, "xy_connection_id": self.xy_connection_id,
+                "xy_session": self.xy_session, "xy_ready": self.xy_ready,
+                "xy_motion_locked": self.xy_motion_locked,
+                "xy_can_query": bool(self.xy_ser is not None and self.xy_ser.is_open and self.xy_protocol_ready),
+                "xy_position_mm": dict(self.xy_position_mm) if self.xy_position_mm is not None else None,
+                "xy_read_time": self.xy_read_time,
+                "xy_source": self.xy_driver.POSITION_SOURCE,
+                "xy_speed_mm_s": dict(self.xy_speed),
             }
 
     def invalidate_z_reference(self, reason):
@@ -200,6 +240,13 @@ class ControlThread(QThread):
     def stop_motion(self):
         # 不排在普通任务后面，运动等待循环也能立即看到这个标志。
         self.cancel_motion.set()
+        # 空闲/故障时的 Esc 也要送到 MCU；串口写入仍只在 run 中执行。
+        with self.command_lock:
+            if self.xy_driver.STOP_WHEN_IDLE and self.running and not self.busy and self.xy_ser is not None:
+                self.busy = True
+                self.request_context = {"request_id": uuid.uuid4().hex, "owner": self.control_owner}
+                self.commands.put_nowait(("xy_stop", "XY", 0))
+                self.busy_changed.emit(True)
 
     def stop_thread(self):
         self.running = False
@@ -221,24 +268,59 @@ class ControlThread(QThread):
         return False
 
     def read_reply(self, port, timeout=1.0):
-        """等待完整的一行；兼容 CR/LF，串口短超时不会把半行当成回复。"""
-        data = bytearray()
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            char = port.read(1)
-            if char in (b"\r", b"\n"):
-                if data:
-                    return data.decode("ascii", errors="replace").strip()
-            elif char:
-                data.extend(char)
-                if len(data) > 256:
-                    raise RuntimeError("串口回复过长，协议可能不匹配")
-        raise TimeoutError("等待设备完整回复超时")
+        return ASI.read_reply(port, timeout)
 
     def send_xy(self, command):
-        """只用于 ASI：命令以回车结尾；不要用它给 Arduino 发步数。"""
-        self.xy_ser.write((command + "\r").encode("ascii"))
-        return self.read_reply(self.xy_ser)
+        return ASI.send(self, command)
+
+    def invalidate_xy(self, reason):
+        self.xy_ready = self.xy_checked = False
+        self.xy_position_mm = None
+        self.xy_read_time = None
+        self.xy_position = "位置未确认"
+        self.view_context_id = uuid.uuid4().hex
+        self.text_ready.emit("XY 未就绪：" + reason)
+
+    def read_g474(self, timeout):
+        return G474.read_reply(self, timeout)
+
+    def write_g474(self, verb, fields=""):
+        return G474.write(self, verb, fields)
+
+    def poll_xy_events(self):
+        return self.xy_driver.poll_events(self)
+
+    def g474_request(self, verb, fields="", timeout=4, interruptible=True):
+        return G474.request(self, verb, fields, timeout, interruptible)
+
+    def g474_check(self):
+        return G474.check(self)
+
+    def read_xy_position(self, after_stop=False):
+        positions = self.xy_driver.read_position(self, after_stop)
+        self.xy_position_mm = positions
+        self.xy_read_time = time.monotonic_ns()
+        self.xy_position = f"X {positions['x_mm']:.4f} mm，Y {positions['y_mm']:.4f} mm"
+        self.xy_ready = self.xy_checked and not self.xy_motion_locked
+        return positions
+
+    def g474_move(self, verb, fields, timeout):
+        return G474.move(self, verb, fields, timeout)
+
+    def move_xy_to(self, target):
+        if (target.get("xy_connection_id") is not None
+                and target["xy_connection_id"] != self.xy_connection_id):
+            raise ValueError("XY 连接已改变，请重新预览路线")
+        if not self.xy_ready:
+            raise ValueError("XY 尚未核对位置")
+        current = self.read_xy_position()
+        if self.should_stop():
+            return False  # 出发位置回读期间按 Esc，尚未发送 M/MOVE_ABS。
+        distances = [(axis, target[axis.lower() + "_mm"] - current[axis.lower() + "_mm"]) for axis in ("X", "Y")]
+        if any(abs(distance) > MAX_XY_MOVE_MM + 1e-9 for _, distance in distances):
+            raise ValueError("XY 每轴单段不能超过 10 mm")
+        timeout = self.xy_timeout(distances)
+        return self.xy_driver.move_absolute(self, target, timeout)
 
     def open_serials(self):
         if self.xy_port and self.xy_port == self.z_port:
@@ -249,33 +331,21 @@ class ControlThread(QThread):
                 self.xy_ser = serial.Serial(self.xy_port, BAUDRATE, timeout=0.05, write_timeout=0.5)
                 self.cancel_motion.wait(0.3)
                 self.xy_ser.reset_input_buffer()
-                reply = self.send_xy("N")
-                if "MS2000" not in reply.upper().replace("-", ""):
-                    raise RuntimeError(f"未识别为 ASI MS-2000：{reply}")
-                for axis in ("X", "Y"):
-                    # 查询而不修改单位和速度。旧固件 UM 回复可能没有 :A 前缀。
-                    reply = self.send_xy(f"UM {axis}?")
-                    match = re.search(rf"\b{axis}\s*=\s*([-+\d.eE]+)", reply)
-                    if not match or float(match[1]) != XY_UNITS_PER_MM:
-                        raise RuntimeError(f"{axis} 单位不是预期的 10000 units/mm：{reply}")
-                    reply = self.send_xy(f"S {axis}?")
-                    match = re.search(rf"\b{axis}\s*=\s*([-+\d.eE]+)", reply)
-                    speed = float(match[1]) if match else 0
-                    if not math.isfinite(speed) or speed <= 0:
-                        raise RuntimeError(f"无法读取 {axis} 速度：{reply}")
-                    self.xy_speed[axis] = speed
-                    self.speed_ready.emit(axis, speed)
-                self.text_ready.emit(f"ASI XY 已连接：{self.xy_port}，沿用控制器当前速度")
+                self.xy_driver.check(self)
+                if self.xy_driver.CONNECTION_MESSAGE:
+                    self.text_ready.emit(self.xy_driver.CONNECTION_MESSAGE.format(port=self.xy_port))
             except Exception as e:
-                if self.xy_ser is not None:
-                    self.xy_ser.close()
-                self.xy_ser = None
+                self.invalidate_xy(str(e))
+                # v1 保留串口用于 STOP 和重新核对；不支持的旧固件也不试探运动。
+                if not self.xy_driver.KEEP_PORT_ON_CHECK_ERROR:
+                    if self.xy_ser is not None:
+                        self.xy_ser.close()
+                    self.xy_ser = None
                 self.text_ready.emit(f"XY 连接失败：{e}")
 
         if self.z_port and self.running:
             try:
                 self.z_ser = serial.Serial(self.z_port, BAUDRATE, timeout=0.05, write_timeout=0.5)
-                # test.ino 在 UNO 串口打开复位后输出 Ready；此处不发送运动来试探设备。
                 reply = self.read_reply(self.z_ser, timeout=4.0)
                 if reply != "Ready":
                     raise RuntimeError(f"未收到 test.ino 的 Ready：{reply}")
@@ -290,104 +360,35 @@ class ControlThread(QThread):
                 self.z_ser = None
                 self.text_ready.emit(f"Z 连接失败：{e}")
 
+    def check_direct_xy(self):
+        return ASI.check(self)
+
     def show_control_info(self, read_position=False):
         if self.xy_ser is not None and read_position:
-            positions = []
-            for axis in ("X", "Y"):
-                reply = self.send_xy(f"W {axis}")
-                parts = reply.split()
-                if len(parts) != 2 or parts[0] != ":A":
-                    raise RuntimeError(f"ASI 位置回复异常：{reply}")
-                position = float(parts[1]) / XY_UNITS_PER_MM
-                if not math.isfinite(position):
-                    raise RuntimeError("ASI 位置不是有效数值")
-                positions.append(f"{axis} {position:.4f} mm")
-            self.xy_position = "，".join(positions)
+            self.read_xy_position()
         xy = "XY：未连接"
         if self.xy_ser is not None:
-            xy = (f"XY [{self.xy_port}]：{self.xy_position} | 设定速度 "
-                  f"X {self.xy_speed['X']:.3f} / Y {self.xy_speed['Y']:.3f} mm/s")
+            xy = (f"XY [{self.xy_backend} · {self.xy_port}]：{self.xy_position} | 设定速度 "
+                  f"X {self.xy_speed.get('X', 0):.3f} / Y {self.xy_speed.get('Y', 0):.3f} mm/s")
+            if self.xy_motion_locked:
+                xy += " | 只读：固件锁运动（MOTION=LOCKED），可查询和停止"
         z = "Z：未连接"
         if self.z_ser is not None:
             z = f"Z [{self.z_port}]：本次指令累计 {self.z_steps:+d} 步（非实测位置）| 脉冲期间约 1000 步/s"
         elif not self.z_position_known:
             z = "Z：连接已关闭，最后一段是否完成未知，请检查设备"
         self.info_ready.emit(xy + "\n" + z)
-        self.connection_ready.emit(self.xy_ser is not None, self.z_ser is not None)
+        self.connection_ready.emit(self.xy_ser is not None and self.xy_ready, self.z_ser is not None)
         self.position_ready.emit(self.position_snapshot())
 
     def halt_xy(self):
-        """HALT 的中止通知与确认可能粘在一起，也可能分成两行。"""
-        reply = self.send_xy("\\")
-        # 本机曾返回 N-21:A；-21 仅在主动 HALT 时是预期回复。
-        stop_reply = r"(?:(?::?N-21|:?A)\s*)+"
-        if not re.fullmatch(stop_reply, reply):
-            raise RuntimeError(f"ASI 停止回复异常：{reply}")
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            self.xy_ser.write(b"/\r")
-            # 等这一次 / 的状态；消化残留的 HALT 确认，不额外堆积查询。
-            while time.monotonic() < deadline:
-                reply = self.read_reply(
-                    self.xy_ser,
-                    timeout=max(0.01, deadline - time.monotonic())
-                )
-                reply = re.sub("^" + stop_reply, "", reply)
-                if reply:
-                    break
-            if reply == "N":
-                return
-            if reply != "B":
-                raise RuntimeError(f"ASI 停止状态异常：{reply}")
-            time.sleep(0.02)
-        raise TimeoutError("无法确认 ASI 已停止，请检查控制器")
+        return self.xy_driver.stop(self)
 
     def move_xy(self, axis, distance_mm):
-        if self.should_stop():
-            return False
-        # 斜向长按在同一条 R 中带 X/Y；不轮流移动两轴。
-        distances = list(zip(("X", "Y"), distance_mm)) if axis == "XY" else [(axis, distance_mm)]
-        parts = [f"{a}={round(d * XY_UNITS_PER_MM)}" for a, d in distances if d != 0]
-        if not parts:
-            return True
-        # 长按独立受 5 秒约束，不能按其有限远端距离拒绝很低的合法速度。
-        timeout = JOG_MAX_SECONDS + 1 if self.jogging else self.xy_timeout(distances)
-        self.view_context_id = uuid.uuid4().hex  # 已尝试 XY 移动，错误后也不能沿用旧视野
-        completed = False
-        try:
-            reply = self.send_xy("R " + " ".join(parts))
-            if reply != ":A":
-                raise RuntimeError(f"ASI 未接受移动：{reply}")
-            # :A 只说明接收成功，还需要等 / 返回 N。
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline:
-                if self.should_stop():
-                    return False
-                reply = self.send_xy("/")
-                if reply == "N":
-                    completed = True
-                    return True
-                if reply != "B":
-                    raise RuntimeError(f"ASI 状态异常：{reply}")
-                self.cancel_motion.wait(0.02)
-            raise TimeoutError(f"ASI 运动等待超过 {timeout:.1f} 秒")
-        finally:
-            if not completed:
-                self.halt_xy()
+        return self.xy_driver.move_relative(self, axis, distance_mm)
 
     def xy_timeout(self, distances):
-        seconds = []
-        for axis, distance in distances:
-            if not distance:
-                continue
-            speed = self.xy_speed.get(axis, 0)
-            if not math.isfinite(speed) or speed <= 0:
-                raise ValueError(f"缺少 {axis} 的有效速度回读，未发送运动")
-            seconds.append(abs(distance) / speed)
-        timeout = max(XY_MOVE_TIMEOUT, 1.5 * max(seconds, default=0) + 2)
-        if timeout > XY_MAX_TIMEOUT:
-            raise ValueError("预计 XY 移动超过 600 秒，请减小距离或提高速度；未发送运动")
-        return timeout
+        return ASI.motion_timeout(self, distances)
 
     def move_z_to(self, target_steps, reference=None):
         """Python 指令绝对定位；UNO 仍只接收方向和相对脉冲数。"""
@@ -451,6 +452,15 @@ class ControlThread(QThread):
                 try:
                     command, axis, value = self.commands.get(timeout=0.05)
                 except queue.Empty:
+                    if self.xy_ser is not None:
+                        try:
+                            self.poll_xy_events()
+                        except Exception as error:
+                            self.invalidate_xy(str(error))
+                            if isinstance(error, serial.SerialException):
+                                self.xy_ser.close()
+                                self.xy_ser = None
+                            self.show_control_info()
                     if self.z_ser is not None:
                         try:
                             self.check_z_input()
@@ -462,17 +472,27 @@ class ControlThread(QThread):
                             self.show_control_info()
                     continue
                 context = dict(self.request_context)
+                self.xy_motion_result = {}
                 result = {**context, "command": command, "axis": axis,
                           "target_steps": value if command == "z_to" else None,
                           "status": "cancelled", "error": None}
                 try:
-                    if self.should_stop():
+                    if self.should_stop() and command not in ("xy_stop", "xy_check", "snapshot", "position"):
                         continue
                     if command == "position":
                         axis = "X"
                         self.show_control_info(read_position=True)
                     elif command == "snapshot":
-                        pass
+                        axis = "XY"  # 以下若失败，撤销 XY 就绪，不影响 UNO 参考。
+                        self.poll_xy_events()
+                    elif command == "xy_check":
+                        if self.xy_ser is None or not self.xy_ser.is_open:
+                            if not self.xy_port or self.xy_port == self.z_port:
+                                raise ValueError("请先选择独立的 XY 串口")
+                            self.xy_ser = serial.Serial(self.xy_port, BAUDRATE, timeout=0.05, write_timeout=0.5)
+                        self.xy_driver.reconnect(self)
+                    elif command == "xy_stop":
+                        self.halt_xy()
                     elif command == "invalidate":
                         self.invalidate_z_reference(str(value))
                         self.z_position_known = False
@@ -500,14 +520,12 @@ class ControlThread(QThread):
                         completed = self.move_z_to(value, context.get("reference"))
                         result["status"] = "completed" if completed else "cancelled"
                         self.text_ready.emit("Z 目标指令已完成" if completed else "Z 定位已取消")
+                    elif command == "xy_to":
+                        completed = self.move_xy_to(value)
+                        result["status"] = "completed" if completed else "cancelled"
+                        result["target_xy_mm"] = {key: value[key] for key in ("x_mm", "y_mm")}
                     elif command == "speed":
-                        reply = self.send_xy(f"S {axis}={value:.5f}")
-                        if reply != ":A":
-                            raise RuntimeError(f"ASI 未接受速度设置：{reply}")
-                        # 控制器会按自身分辨率/上限调整速度，以回读值为准。
-                        reply = self.send_xy(f"S {axis}?")
-                        match = re.search(rf"\b{axis}\s*=\s*([-+\d.eE]+)", reply)
-                        speed = float(match[1]) if match else 0
+                        speed = self.xy_driver.set_speed(self, axis, value)
                         if not math.isfinite(speed) or speed <= 0:
                             raise RuntimeError(f"无法确认 {axis} 速度：{reply}")
                         self.xy_speed[axis] = speed
@@ -543,16 +561,19 @@ class ControlThread(QThread):
                                     break
                                 total += Z_CHUNK_STEPS
                         self.text_ready.emit(message)
-                        result["status"] = "cancelled" if self.should_stop() else "completed"
-                    if command not in ("move", "jog", "z_to"):
+                        result["status"] = ("cancelled" if self.should_stop()
+                            or self.xy_motion_result.get("wire_status") == "CANCELLED" else "completed")
+                    if command not in ("move", "jog", "z_to", "xy_to"):
                         result["status"] = "completed"
                     if axis in ("X", "Y", "XY") and command in ("move", "jog"):
-                        self.show_control_info(read_position=True)
+                        self.xy_driver.finish_manual(self, context, result)
                 except Exception as e:
                     # 超时后不重试运动：无法判断前一条是否已经执行，必须重新连接。
-                    if not isinstance(e, ValueError) and axis in ("X", "Y", "XY") and self.xy_ser is not None:
-                        self.xy_ser.close()
-                        self.xy_ser = None
+                    if not isinstance(e, ValueError) and axis in ("X", "Y", "XY"):
+                        self.invalidate_xy(str(e))
+                        if self.xy_ser is not None and self.xy_driver.close_on_error(self, e):
+                            self.xy_ser.close()
+                            self.xy_ser = None
                     if axis == "Z" and self.z_ser is not None and (not isinstance(e, ValueError) or not self.z_position_known):
                         self.z_ser.close()
                         self.z_ser = None
@@ -566,6 +587,9 @@ class ControlThread(QThread):
                         self.busy = False
                     self.show_control_info()
                     result["position"] = self.position_snapshot()
+                    if axis in ("X", "Y", "XY"):
+                        result.update(self.xy_motion_result)
+                        result["xy_readback_mm"] = result["position"]["xy_position_mm"]
                     result["finished_monotonic_ns"] = time.monotonic_ns()
                     self.result_ready.emit(result)
                     self.busy_changed.emit(False)
@@ -575,6 +599,8 @@ class ControlThread(QThread):
                 if port is not None:
                     port.close()
             self.xy_ser = None
+            self.xy_ready = False
+            self.xy_position_mm = None
             self.z_ser = None
             self.z_position_known = False
             self.invalidate_z_reference("控制连接已关闭")

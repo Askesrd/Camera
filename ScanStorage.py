@@ -114,6 +114,36 @@ def read_image(path, width=None, height=None):
     return frame
 
 
+def check_xy_sample(run, record):
+    """写入和只读恢复共用；格子身份必须来自冻结的路线。"""
+    if run.get("scan_kind", "z") != "xy":
+        if record.get("scan_kind", "z") == "xy":
+            raise ValueError("XY 图块不能写入 Z 扫描")
+        return
+    row, column, order = (record.get(key) for key in ("row", "column", "acquisition_order"))
+    targets = run.get("targets", [])
+    if (any(type(v) is not int or v < 0 for v in (row, column, order))
+            or order != record.get("sample_id") or not 0 <= order < len(targets)
+            or targets[order].get("row") != row or targets[order].get("column") != column
+            or record.get("target_steps") != run.get("fixed_z_steps")
+            or record.get("acknowledged_steps") != run.get("fixed_z_steps")
+            or record.get("z_reference_id") != run.get("z_reference_id")
+            or record.get("xy_connection_id") != run.get("xy_connection_id")
+            or record.get("xy_position_status") != "within_tolerance" or not record.get("motion_request_id")):
+        raise ValueError("XY 格子、拍摄顺序、固定 Z 或完成身份无效")
+    tolerance = run.get("xy_tolerance_mm")
+    if type(tolerance) not in (int, float) or not math.isfinite(tolerance) or not 0 <= tolerance <= 1:
+        raise ValueError("XY 位置容差无效")
+    target, actual = record.get("xy_target_mm"), record.get("xy_readback_mm")
+    if not isinstance(target, dict) or not isinstance(actual, dict):
+        raise ValueError("XY 缺少目标或双轴回读")
+    for key in ("x_mm", "y_mm"):
+        if (type(target.get(key)) not in (int, float) or type(actual.get(key)) not in (int, float)
+                or not math.isfinite(actual[key]) or target[key] != targets[order].get(key)
+                or abs(actual[key] - target[key]) > tolerance + 1e-10):
+            raise ValueError("XY 目标不属于此格或回读超差")
+
+
 def read_run(run_dir, verify_images=True, image_details=False, cancelled=None):
     """只读恢复：JSONL 是采样事实来源，不恢复任何运动权限。"""
     path = Path(run_dir)
@@ -140,6 +170,7 @@ def read_run(run_dir, verify_images=True, image_details=False, cancelled=None):
                         or type(score) not in (int, float) or not math.isfinite(score)
                         or record.get("capture_status") != "committed"):
                     raise ValueError("重复点、错误身份或无效的位置/分数")
+                check_xy_sample(run, record)
                 candidates = record.get("candidates", [])
                 representative = record.get("representative_index")
                 estimate = record.get("estimated_z_um")
@@ -264,6 +295,10 @@ def export_run(run_dir, run, records, output_dir, interval=None, cancelled=None,
               "camera_seq", "camera_timestamp_us", "captured_at_utc", "exposure_us", "gain_percent", "roi", "quality_status",
               "freshness_method", "freshness_verified", "fresh_guard_ms", "image_path",
               "candidate_score_1", "candidate_score_2", "candidate_score_3", "export_status", "export_error"]
+    if run.get("scan_kind") == "xy":
+        fields += ["row", "column", "acquisition_order", "xy_target_x_mm", "xy_target_y_mm",
+                   "xy_readback_x_mm", "xy_readback_y_mm", "xy_deviation_x_mm", "xy_deviation_y_mm",
+                   "xy_tolerance_mm", "xy_position_status", "motion_request_id", "xy_connection_id", "xy_source"]
     processed_count = 0
     try:
         with (path / "samples.jsonl").open("x", encoding="utf-8", newline="\n") as index:
@@ -335,6 +370,10 @@ def export_run(run_dir, run, records, output_dir, interval=None, cancelled=None,
             selected = record.get("representative_index")
             representative = candidates[selected] if type(selected) is int and 0 <= selected < len(candidates) else {}
             row = {field: record.get(field) for field in fields}
+            if run.get("scan_kind") == "xy":
+                for label in ("target", "readback", "deviation"):
+                    for axis in ("x", "y"):
+                        row[f"xy_{label}_{axis}_mm"] = (record.get(f"xy_{label}_mm") or {}).get(axis + "_mm")
             row.update(representative_host_frame_id=representative.get("host_frame_id"),
                        camera_stream_id=representative.get("camera_stream_id"),
                        camera_seq=representative.get("camera_seq"), camera_timestamp_us=representative.get("camera_timestamp_us"),
@@ -379,6 +418,7 @@ def commit_sample(run_dir, frame, record):
         raise ValueError("采样点编号、位置或分数无效")
     if record.get("run_id", run["run_id"]) != run["run_id"]:
         raise ValueError("采样点不属于此 Run")
+    check_xy_sample(run, record)
     method = record.get("freshness_method")
     if method == "continuous_unverified":
         if (run.get("capture_policy") != "continuous_auto" or run.get("freshness_method") != method
@@ -402,7 +442,8 @@ def commit_sample(run_dir, frame, record):
     if re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]", name.split(".", 1)[0].rstrip().upper()):
         name = "_" + name
     prefix = name + "_" if name else ""
-    relative = f"images/{prefix}s{sample_id:06d}_z{target:+08d}.png"
+    cell = f"_r{record['row']:03d}_c{record['column']:03d}" if run.get("scan_kind") == "xy" else ""
+    relative = f"images/{prefix}s{sample_id:06d}{cell}_z{target:+08d}.png"
     record.update(run_id=run["run_id"], image_path=relative, capture_status="committed")
     write_image(path / relative, frame)
     with (path / "samples.jsonl").open("a", encoding="utf-8", newline="\n") as stream:
