@@ -8,7 +8,8 @@ import copy
 from pathlib import Path
 
 import cv2 as cv
-from PyQt5.QtCore import QEvent, QRect, QSignalBlocker, Qt, QTimer
+import Calibration as cal
+from PyQt5.QtCore import QEvent, QRect, QSignalBlocker, Qt, QTimer, QLockFile, QDir
 from PyQt5.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
@@ -23,8 +24,9 @@ from Laplacian import LaplacianThread
 from Control import (
     ControlThread, MAX_XY_MOVE_MM, MAX_Z_MOVE_STEPS, check_z_target,
 )
+from G474 import XY_DEFAULT_SPEED_MM_S, XY_MAX_SPEED_MM_S
 from Scan import (ScanThread, make_scan_plan, point_target, make_fine_source, check_fine_scan,
-                  best_focus_point, make_xy_focus, check_xy_focus, make_xy_plan, check_xy_plan_position)
+                  best_focus_point, make_xy_focus, check_xy_focus, make_xy_job, same_xy_route, check_xy_plan_position)
 from ScanView import ScanPanel, XYRouteView, roi_from_drag
 
 
@@ -32,18 +34,21 @@ SETTINGS_PATH = Path(__file__).with_name("settings.json")
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, mode, xy_port="", z_port="", offline=False, xy_backend="asi"):
+    def __init__(self, mode, xy_port="", z_port="", offline=False, xy_backend="asi", z_backend="uno"):
         super().__init__()
         self.offline = offline
         self.camera_thread = CameraThread(mode)
         self.laplacian_thread = LaplacianThread()
-        self.control_thread = ControlThread(xy_port, z_port, xy_backend)
+        self.control_thread = ControlThread(xy_port, z_port, xy_backend, z_backend)
         self.scan_thread = ScanThread(self.control_thread, self.camera_thread)
         self.scan_active = False
         self.fine_scan_source = None
         self.xy_focus_source = None
         self.xy_preview_plan = None
         self.xy_route_dialog = None
+        self.xy_points = {1: [None]*4, 2: [None]*5}
+        self.field_rect = self.field_profile = self.field_fit = None
+        self.pending_point = self.last_revisit = None
         self.workers_stopping = False
         self.camera_diagnostic_data = {}
         self.current_frame = None
@@ -59,6 +64,7 @@ class MainWindow(QMainWindow):
         self.motion_buttons = []
         self.axis_inputs = {}
         self.speed_inputs = {}
+        self.speed_buttons = {}
         self.exposure_connected = False
         self.exposure_request_id = 0
         self.gain_connected = False
@@ -183,6 +189,7 @@ class MainWindow(QMainWindow):
             direction = " / ".join(f"{a}{'+' if d > 0 else '−'}" for a, d in (("X", dx), ("Y", dy)) if d)
             button.setToolTip(f"长按 {direction}，松开停止；左 X−，上 Y+")
             button.setAccessibleName(f"长按 {direction}")
+            button.setProperty("xy_axes", "".join(a for a, d in zip("XY", (dx, dy)) if d))
             button.pressed.connect(lambda d=(dx, dy), b=button: self.start_jog("XY", d, b))
             button.released.connect(self.end_jog)
             arrows.addWidget(button, row, column)
@@ -191,7 +198,7 @@ class MainWindow(QMainWindow):
         xy_center.setAlignment(Qt.AlignCenter)
         arrows.addWidget(xy_center, 1, 1)
         xy_layout.addLayout(arrows)
-        speed_title = QLabel("Speed  /  mm/s")
+        speed_title = QLabel("速度输入 / mm/s（最高 8）" if xy_backend == "g474" else "速度输入 / mm/s")
         speed_title.setAlignment(Qt.AlignCenter)
         xy_layout.addWidget(speed_title)
         speed_grid = QGridLayout()
@@ -200,9 +207,12 @@ class MainWindow(QMainWindow):
             speed.setDecimals(5)
             speed.setRange(0.00001, 100.0)
             speed.setSingleStep(0.1)
-            speed.setToolTip("连接后读取当前速度；点击 Set 才应用，以控制器回读值为准")
+            if xy_backend == "g474":
+                speed.setValue(XY_DEFAULT_SPEED_MM_S)
+            speed.setToolTip("点击 Set 应用输入值。设备实际速度见状态区的 S 实读。")
             self.speed_inputs[axis] = speed
             set_button = QPushButton("Set")
+            self.speed_buttons[axis] = set_button
             set_button.setAccessibleName(f"设置 {axis} 速度")
             set_button.clicked.connect(
                 lambda checked=False, a=axis:
@@ -211,8 +221,12 @@ class MainWindow(QMainWindow):
             speed_grid.addWidget(QLabel(axis), row, 0)
             speed_grid.addWidget(speed, row, 1)
             speed_grid.addWidget(set_button, row, 2)
-            self.motion_buttons.append((set_button, axis))
         xy_layout.addLayout(speed_grid)
+        self.btn_xy_defaults = QPushButton("应用默认 · 5 mm/s / 100 ms")
+        self.btn_xy_defaults.setVisible(xy_backend == "g474")
+        self.btn_xy_defaults.setToolTip("设置并核对 X、Y 两轴的速度和加减速时间")
+        self.btn_xy_defaults.clicked.connect(lambda: self.control_thread.send_command("xy_defaults", "XY"))
+        xy_layout.addWidget(self.btn_xy_defaults)
         xy_layout.addWidget(QLabel("单次距离"))
         distance_grid = QGridLayout()
         for row, axis in enumerate(("X", "Y")):
@@ -240,8 +254,58 @@ class MainWindow(QMainWindow):
         xy_layout.addWidget(self.btn_xy_check)
         controls.addWidget(xy_group)
 
+        # 两种取点共用手动 XY 和相机。标定有效区与评分 ROI 独立。
+        self.field_group = QGroupBox("XY 范围与视野")
+        fg = QGridLayout(self.field_group)
+        self.area_mode = QComboBox()
+        self.area_mode.addItems(["手填扫描范围", "中心准星 · 取样品四角", "标定视野 · 同一特征"])
+        fg.addWidget(self.area_mode, 0, 0, 1, 2)
+        self.field_mag = QLineEdit()
+        self.field_mag.setPlaceholderText("当前倍率 / 光路标识")
+        self.field_mag.setMaxLength(64)
+        fg.addWidget(self.field_mag, 1, 0, 1, 2)
+        self.btn_field_box = QPushButton("框选有效区")
+        self.btn_field_box.setCheckable(True)
+        self.btn_field_box.toggled.connect(self.on_field_box)
+        self.btn_field_save = QPushButton("保存标定…")
+        self.btn_field_save.clicked.connect(self.save_field)
+        fg.addWidget(self.btn_field_box, 2, 0)
+        fg.addWidget(self.btn_field_save, 2, 1)
+        self.point_buttons = []
+        for i in range(5):
+            button = QPushButton()
+            button.clicked.connect(lambda checked=False, slot=i: self.record_xy_point(slot))
+            fg.addWidget(button, 3+i//2, i%2)
+            self.point_buttons.append(button)
+        self.btn_points_clear = QPushButton("清空取点")
+        self.btn_points_clear.clicked.connect(self.clear_points)
+        fg.addWidget(self.btn_points_clear, 5, 1)
+        self.field_message = QLabel()
+        self.field_message.setTextFormat(Qt.PlainText)
+        self.field_message.setWordWrap(True)
+        fg.addWidget(self.field_message, 6, 0, 1, 2)
+        self.btn_field_load = QPushButton("载入标定…")
+        self.btn_field_load.clicked.connect(self.load_field)
+        self.btn_field_remove = QPushButton("手填步长")
+        self.btn_field_remove.clicked.connect(self.remove_field)
+        fg.addWidget(self.btn_field_load, 7, 0)
+        fg.addWidget(self.btn_field_remove, 7, 1)
+        self.field_info = QLabel()
+        self.field_info.setWordWrap(True)
+        self.field_info.setTextFormat(Qt.PlainText)
+        fg.addWidget(self.field_info, 8, 0, 1, 2)
+        self.field_confirm = QCheckBox("确认倍率、相机和安装方向")
+        fg.addWidget(self.field_confirm, 9, 0, 1, 2)
+        self.overlap = QDoubleSpinBox()
+        self.overlap.setRange(0, 99.99)
+        self.overlap.setValue(50)
+        self.overlap.setPrefix("目标重叠  ")
+        self.overlap.setSuffix(" %")
+        fg.addWidget(self.overlap, 10, 0, 1, 2)
+        controls.addWidget(self.field_group)
+
         # Z 保留原来的步数和短段长按，不换算成毫米。
-        z_group = QGroupBox("Z 轴  /  Arduino")
+        z_group = QGroupBox("Z 轴  /  G474" if z_backend == "g474" else "Z 轴  /  Arduino")
         z_grid = QGridLayout(z_group)
         amount = QSpinBox()
         amount.setRange(1, MAX_Z_MOVE_STEPS)
@@ -258,7 +322,8 @@ class MainWindow(QMainWindow):
             )
             hold_button = QPushButton(f"长按 Z{sign}")
             hold_button.setAutoRepeat(False)
-            hold_button.setToolTip("松开或移出按钮停止；Z 需走完当前最多 50 步")
+            hold_button.setToolTip("松开或移出按钮请求全局停止" if z_backend == "g474"
+                                   else "松开或移出按钮停止；Z 需走完当前最多 50 步")
             hold_button.pressed.connect(lambda d=direction, b=hold_button: self.start_jog("Z", d, b))
             hold_button.released.connect(self.end_jog)
             z_grid.addWidget(step_button, 1, column)
@@ -267,8 +332,11 @@ class MainWindow(QMainWindow):
 
         self.z_reference_buttons = []
         for column, (text, reset) in enumerate((("确认软件参考", False), ("当前位置设零", True))):
+            if z_backend == "g474":
+                text = "建立零参考" if not reset else "重设零参考"
             button = QPushButton(text)
-            button.setToolTip("仅建立新软件参考并清除 A/B，不发送运动，也不是机械回零")
+            button.setToolTip("人工核对 Z 接线和当前位置后点击；G474 从此处累计为 0，清除旧 A/B；不发脉冲，不是机械回零"
+                             if z_backend == "g474" else "仅建立新软件参考并清除 A/B，不发送运动，也不是机械回零")
             button.clicked.connect(lambda checked=False, zero=reset:
                                    self.control_thread.send_command("reference", "Z", zero))
             z_grid.addWidget(button, 3, column)
@@ -376,6 +444,7 @@ class MainWindow(QMainWindow):
         xy_scan_group = QGroupBox("固定 Z · XY 蛇形采集")
         xy_scan_grid = QGridLayout(xy_scan_group)
         self.xy_scan_boxes = {}
+        self.xy_input_labels = {}
         for row, (key, title, default) in enumerate((
                 ("x_min_mm", "X 最小", 0), ("x_max_mm", "X 最大", 0),
                 ("y_min_mm", "Y 最小", 0), ("y_max_mm", "Y 最大", 0),
@@ -391,7 +460,8 @@ class MainWindow(QMainWindow):
             box.setKeyboardTracking(False)
             box.valueChanged.connect(self.clear_xy_preview)
             self.xy_scan_boxes[key] = box
-            xy_scan_grid.addWidget(QLabel(title), row, 0)
+            self.xy_input_labels[key] = QLabel(title)
+            xy_scan_grid.addWidget(self.xy_input_labels[key], row, 0)
             xy_scan_grid.addWidget(box, row, 1)
         self.xy_scan_boxes["xy_tolerance_mm"].setToolTip("需按实机回读表现设置；0 表示严格相等，不是已标定精度")
         self.xy_settle = QSpinBox()
@@ -424,7 +494,7 @@ class MainWindow(QMainWindow):
         xy_scan_grid.addWidget(self.btn_xy_scan, 13, 0, 1, 2)
         controls.addWidget(xy_scan_group)
 
-        self.btn_position = QPushButton("刷新 XY 位置")
+        self.btn_position = QPushButton("刷新 XY 状态与位置" if xy_backend == "g474" else "刷新 XY 位置")
         self.btn_position.clicked.connect(lambda: self.control_thread.send_command("position"))
         self.motion_buttons.append((self.btn_position, "X"))
         controls.addWidget(self.btn_position)
@@ -518,6 +588,12 @@ class MainWindow(QMainWindow):
         self.scan_thread.task_result.connect(self.on_scan_result)
         self.scan_thread.finished.connect(self.on_scan_stopped)
 
+        self.area_mode.currentIndexChanged.connect(self.change_area_mode)
+        self.field_mag.textChanged.connect(self.change_magnification)
+        self.field_confirm.toggled.connect(self.clear_xy_preview)
+        self.overlap.valueChanged.connect(self.clear_xy_preview)
+        self.change_area_mode()
+
         QApplication.instance().installEventFilter(self)
         self.update_controls(True)
         if offline:
@@ -589,6 +665,13 @@ class MainWindow(QMainWindow):
             self.gain_request_id = self.camera_thread.set_gain(self.gain_box.value())
 
     def on_diagnostic(self, diagnostic):
+        if any(self.camera_diagnostic_data.get(k) != diagnostic.get(k) for k in
+               ("camera_stream_id", "camera_id", "camera_model", "mode", "pixel_format", "width", "height")):
+            self.field_rect = None
+            self.current_frame = None
+            self.invalidate_points("相机连接或模式改变，请重新取点")
+            self.field_confirm.setChecked(False)
+            self.clear_xy_preview()
         self.camera_diagnostic_data = copy.deepcopy(diagnostic)
         trigger = "支持软件触发能力位" if diagnostic.get("software_trigger_supported") else "未报告软件触发能力"
         api = diagnostic.get("frame_info_api") or "等待帧信息"
@@ -614,6 +697,9 @@ class MainWindow(QMainWindow):
             button.setEnabled(not locked and not self.closing)
 
     def on_camera_stopped(self):
+        self.invalidate_points("相机已停止，请重新取点")
+        self.field_confirm.setChecked(False)
+        self.current_frame = None
         self.exposure_connected = False
         self.auto_exposure.setEnabled(False)
         self.exposure_box.setEnabled(False)
@@ -626,6 +712,16 @@ class MainWindow(QMainWindow):
     def on_z_position(self, position):
         if position.get("state_monotonic_ns", 0) < self.z_snapshot.get("state_monotonic_ns", 0):
             return
+        if self.z_snapshot and (any(self.z_snapshot.get(k) != position.get(k) for k in
+                ("xy_connection_id", "xy_coordinate_id", "xy_session"))
+                or not position.get("motion_busy") and not position.get("xy_ready")):
+            self.invalidate_points("XY 连接、坐标系或就绪状态改变，请重新取点")
+            self.field_confirm.setChecked(False)
+        if self.z_snapshot and any(self.z_snapshot.get(k) != position.get(k) for k in
+                ("z_command_steps", "z_reference_id", "view_context_id", "z_position_valid")):
+            self.last_revisit = None
+            if not self.scan_active:
+                self.xy_focus_source = None
         self.z_snapshot = position
         known = position["z_position_valid"]
         reference = "已确认" if position["z_reference_confirmed"] else "未确认"
@@ -642,6 +738,20 @@ class MainWindow(QMainWindow):
 
     def on_motion_result(self, result):
         self.on_z_position(result["position"])
+        request = self.pending_point
+        if not request or request["request_id"] != result.get("request_id"):
+            return
+        self.pending_point = None
+        try:
+            point = cal.finish_point(request, result, self.control_thread.position_snapshot(), self.camera_diagnostic_data)
+            mode = self.area_mode.currentIndex()
+            if mode != request["purpose"] or self.scan_active or self.closing:
+                raise ValueError("取点已取消")
+            self.xy_points[mode][point["slot"]] = point
+            self.show_points()
+        except (ValueError, KeyError, TypeError) as error:
+            self.field_message.setText("未记录：" + str(error))
+        self.clear_xy_preview()
 
     def return_z_mark(self, mark):
         if mark in self.z_snapshot.get("marks", {}):
@@ -652,6 +762,8 @@ class MainWindow(QMainWindow):
         self.focus_label.setText(f"{score:.2f}")
 
     def on_speed(self, axis, speed):
+        if self.control_thread.xy_backend == "g474" and not 0.00001 <= speed <= XY_MAX_SPEED_MM_S:
+            return  # 超限的实读值单独显示，编辑框不替用户选择纠正值。
         self.speed_inputs[axis].setValue(speed)
 
     def on_connections(self, xy_ready, z_ready):
@@ -663,15 +775,26 @@ class MainWindow(QMainWindow):
         self.control_busy = busy
         manual = self.z_snapshot.get("control_owner", "manual") == "manual" and not self.scan_active
         if not busy:
-            self.end_jog()
+            self.end_jog(stop=False)  # worker 已结案/有界停止，不因刷新按钮再发一笔 STOP。
         for button, axis in self.motion_buttons:
             ready = self.z_ready if axis == "Z" else self.xy_ready
+            if axis == "Z":
+                ready = ready and self.z_snapshot.get("z_motion_ready", True)
+            elif ready and self.control_thread.xy_backend == "g474":
+                profile = self.z_snapshot.get("xy_profile") or {}
+                axes = button.property("xy_axes") or axis
+                ready = all(profile.get(f"RS_{a}", 0) & 0x02 for a in axes)
             # 正在按住的按钮必须保留，以便接收 released。
             button.setEnabled(ready and manual and (not busy or button is self.jog_button))
         for amount in self.axis_inputs.values():
             amount.setEnabled(not busy and manual)
-        for speed in self.speed_inputs.values():
-            speed.setEnabled(self.xy_ready and not busy and manual)
+        g474 = self.control_thread.xy_backend == "g474"
+        can_set = self.z_snapshot.get("xy_can_configure", False) if g474 else self.xy_ready
+        can_set = can_set and not busy and manual and not self.closing
+        for axis, speed in self.speed_inputs.items():
+            speed.setEnabled(can_set)
+            self.speed_buttons[axis].setEnabled(can_set)
+        self.btn_xy_defaults.setEnabled(g474 and can_set)
         self.btn_position.setEnabled(self.z_snapshot.get("xy_can_query", self.xy_ready)
                                      and not busy and manual and not self.closing)
         z_idle = self.z_ready and not busy and manual
@@ -679,7 +802,7 @@ class MainWindow(QMainWindow):
                                      and bool(self.control_thread.xy_port))
         valid = self.z_snapshot.get("z_position_valid", False)
         for button in self.z_reference_buttons:
-            button.setEnabled(z_idle and valid)
+            button.setEnabled(z_idle and self.z_snapshot.get("z_can_reference", valid))
         for button in self.z_mark_buttons.values():
             button.setEnabled(z_idle and valid and self.z_snapshot.get("z_reference_confirmed", False))
         for button in self.z_return_buttons.values():
@@ -717,22 +840,222 @@ class MainWindow(QMainWindow):
         self.update_record_actions()
         self.update_xy_controls()
 
+    def change_area_mode(self):
+        self.pending_point = None
+        self.btn_field_box.setChecked(False)
+        self.btn_roi.setChecked(False)
+        self.xy_focus_source = None
+        if self.area_mode.currentIndex():
+            self.scan_panel.btn_expand.setChecked(False)
+        self.show_points()
+        self.clear_xy_preview()
+        self.update_scan_plan()
+
+    def invalidate_points(self, reason):
+        if self.pending_point or any(any(points) for points in self.xy_points.values()):
+            self.pending_point = self.field_fit = None
+            self.xy_points = {1: [None]*4, 2: [None]*5}
+            self.xy_focus_source = None
+            self.show_points()
+            self.field_message.setText(reason)
+        self.xy_preview_plan = None
+        self.xy_range_confirm.setChecked(False)
+        if self.xy_route_dialog:
+            self.xy_route_dialog.close()
+
+    def clear_points(self):
+        mode = self.area_mode.currentIndex()
+        if not mode:
+            return
+        self.pending_point = None
+        self.xy_points[mode] = [None] * len(self.xy_points[mode])
+        if mode == 1:
+            self.xy_focus_source = None
+        else:
+            self.field_fit = None
+        self.show_points()
+        self.clear_xy_preview()
+
+    def change_magnification(self):
+        self.field_confirm.setChecked(False)
+        self.last_revisit = self.xy_focus_source = None
+        self.invalidate_points("倍率标识已变，请重新取点")
+        self.clear_xy_preview()
+
+    def show_points(self):
+        mode = self.area_mode.currentIndex()
+        points = self.xy_points.get(mode, [])
+        names = ("左上", "右上", "右下", "左下", "中心") if mode == 2 else ("角 1", "角 2", "角 3", "角 4")
+        for i, button in enumerate(self.point_buttons):
+            button.setVisible(i < len(points))
+            if i < len(points):
+                p = points[i]
+                button.setText(("重录" if p else "记录") + names[i])
+                button.setToolTip(f"X {p['xy_mm']['x_mm']:.4f}  Y {p['xy_mm']['y_mm']:.4f} mm" if p else "重新查询双轴坐标")
+        for w in (self.btn_field_box, self.btn_field_save):
+            w.setVisible(mode == 2)
+        for w in (self.btn_field_load, self.btn_field_remove):
+            w.setVisible(mode != 2)
+        self.btn_points_clear.setVisible(bool(mode))
+        note = ""
+        try:
+            if mode == 2:
+                self.field_fit = None
+                note = "填写倍率，框选包围图像中心的有效区。将同一特征依次移到四角，最后对准中心。"
+                if self.field_rect:
+                    note += f"\n原图有效区 {self.field_rect} px"
+                if all(points[:4]):
+                    fit = cal.fit_field(points if points[4] else points[:4], self.field_rect, self.field_mag.text())
+                    note = f"四角 RMS {fit['rms_mm']:.5f} mm，最大 {max(fit['corner_error_px']):.2f} px"
+                    if fit["center_check"]:
+                        note += f"\n中心偏差 {fit['center_check']['error_px']:.2f} px"
+                    note += f" · 筛查线 {fit['limit_px']:.2f} px"
+                    if fit["passed"]:
+                        self.field_fit = fit
+                        note += "\n复核通过，可保存后在采集模式载入"
+                    elif max(fit["corner_error_px"]) > fit["limit_px"] or points[4]:
+                        note += "\n残差超限，请核对特征并重录"
+                    else:
+                        note += "\n请独立记录中心点"
+            if mode == 1:
+                note = "如需标定步长，请先填写倍率并载入。将四个不同样品角依次移至中心准星。"
+                if all(points):
+                    bounds = cal.corner_bounds(points, cal.point_context(self.control_thread.position_snapshot(),
+                                                                       self.camera_diagnostic_data))
+                    note = (f"首点 ({bounds['x_min_mm']:.4f}, {bounds['y_min_mm']:.4f}) mm\n"
+                            "请手动靠近首点，在矩形内做 Z 扫描，再选峰回位。")
+            if points and not all(points):
+                note += f"\n已记录 {sum(p is not None for p in points)} / {len(points)}"
+        except (ValueError, KeyError, TypeError) as error:
+            note = str(error)
+        self.field_message.setText(note)
+        if self.current_frame is not None:
+            self.on_frame(self.current_frame)
+
+    def record_xy_point(self, slot):
+        mode = self.area_mode.currentIndex()
+        if (self.pending_point or self.scan_active or self.offline or self.closing or not mode
+                or self.current_frame is None or self.camera_locked):
+            return
+        try:
+            camera = self.camera_diagnostic_data
+            if self.current_frame.shape[:2] != (camera.get("height"), camera.get("width")):
+                raise ValueError("当前画面尺寸与相机不符")
+            rect = self.field_rect if mode == 2 else None
+            if mode == 2 and (not rect or not self.field_mag.text().strip()):
+                raise ValueError("请填写倍率并先框选有效区")
+            request = cal.begin_point(self.control_thread.position_snapshot(), camera, rect, slot)
+            request["purpose"] = mode
+            self.pending_point = request
+            if not self.control_thread.send_command("position", request_id=request["request_id"]):
+                self.pending_point = None
+                raise ValueError("查询未提交，请等待当前任务结束")
+            self.xy_points[mode][slot] = None
+            if mode == 2:
+                self.xy_points[2][4] = None
+            else:
+                self.xy_focus_source = None
+            self.show_points()
+            self.field_message.setText("正在读取双轴实际位置…")
+            self.clear_xy_preview()
+        except (ValueError, KeyError, TypeError) as error:
+            self.field_message.setText(str(error))
+
+    def save_field(self):
+        if not self.field_fit:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "保存已复核的标定", "field.json", "标定文件 (*.json)")
+        if path and self.field_fit:
+            try:
+                cal.save_field(path, self.field_fit)
+                self.field_message.setText("已保存。切换到四角取区或手填范围后载入并确认。")
+            except (OSError, ValueError) as error:
+                self.field_message.setText(str(error))
+
+    def load_field(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选择视野标定", "", "标定文件 (*.json)")
+        if not path:
+            return
+        self.field_confirm.setChecked(False)
+        try:
+            self.field_profile = cal.load_field(path, self.camera_diagnostic_data, self.field_mag.text())
+            self.xy_focus_source = None
+            self.field_message.setText("已载入，请核对实际光路并勾选确认")
+        except (OSError, ValueError) as error:
+            self.field_profile = None
+            self.field_message.setText("未载入，请先填当前倍率并核对模式：" + str(error))
+        self.clear_xy_preview()
+
+    def remove_field(self):
+        self.field_profile = None
+        self.field_confirm.setChecked(False)
+        self.show_points()
+        self.clear_xy_preview()
+
     def clear_xy_preview(self, *args):
         self.xy_preview_plan = None
+        if self.xy_route_dialog is not None:
+            self.xy_route_dialog.close()
         if hasattr(self, "xy_range_confirm"):
             self.xy_range_confirm.setChecked(False)
             self.update_xy_controls()
 
     def xy_plan_from_inputs(self):
-        return make_xy_plan(*(self.xy_scan_boxes[key].value() for key in
-            ("x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm", "x_step_mm", "y_step_mm")),
-            self.camera_diagnostic_data.get("width", 0), self.camera_diagnostic_data.get("height", 0), self.roi)
+        if self.area_mode.currentIndex() == 2:
+            raise ValueError("请先结束视野标定并选择采集范围")
+        config = {k: box.value() for k, box in self.xy_scan_boxes.items()}
+        config.update(width=self.camera_diagnostic_data.get("width", 0), height=self.camera_diagnostic_data.get("height", 0),
+            roi=self.roi, mode=self.camera_thread.mode, settle_ms=self.xy_settle.value(),
+            exposure_us=round(self.exposure_box.value()*1000), field_calibration=self.field_profile,
+            optical_magnification=self.field_mag.text(), field_confirmed=self.field_confirm.isChecked(),
+            overlap_target=self.overlap.value()/100 if self.field_profile else .5,
+            xy_corners=self.xy_points[1] if self.area_mode.currentIndex() == 1 else None)
+        return make_xy_job(config, self.control_thread.position_snapshot(), self.camera_diagnostic_data)
 
     def update_xy_controls(self, *args):
         idle = not self.scan_active and not self.closing and not self.offline
-        for widget in (*self.xy_scan_boxes.values(), self.xy_settle):
-            widget.setEnabled(idle)
+        mode = self.area_mode.currentIndex()
+        self.field_group.setEnabled(idle and not self.pending_point)
+        self.btn_field_save.setEnabled(bool(self.field_fit))
+        self.btn_field_box.setEnabled(self.current_frame is not None)
+        for i, button in enumerate(self.point_buttons):
+            button.setEnabled(not self.control_busy and self.current_frame is not None and not self.camera_locked
+                              and not self.btn_field_box.isChecked() and (i != 4 or all(self.xy_points[2][:4])))
+        for widget in (self.field_confirm, self.overlap, self.field_info):
+            widget.setVisible(mode != 2 and self.field_profile is not None)
+        self.btn_field_remove.setEnabled(self.field_profile is not None)
+        if self.field_profile:
+            f = self.field_profile
+            m = f["image_mode"]
+            text = f"{m['camera_model']} · {m['width']}×{m['height']} · {f['magnification']}\n有效区 {f['rect_px']} px"
+            text += f"\n中心偏差 {f['center_check']['error_px']:.2f} px · 模式 {m['mode']}"
+            self.field_info.setToolTip(f"设备 {m['camera_id']} / {m['pixel_format']}\n"
+                                       f"特征像素位移到台轴 mm 的矩阵 {f['pixel_to_stage']}")
+            try:
+                cal.check_field(f, self.camera_diagnostic_data, self.field_mag.text())
+                geom = cal.field_geometry(f, self.overlap.value()/100)
+                x, y = geom["step_mm"]
+                text += f"\n步长 X {x:.4f} / Y {y:.4f} mm"
+            except ValueError as error:
+                text += "\n" + str(error)
+            self.field_info.setText(text)
+        idle = idle and mode != 2 and not self.pending_point
+        for key, box in self.xy_scan_boxes.items():
+            derived = (key.endswith(("_min_mm", "_max_mm")) and mode == 1
+                       or "step" in key and self.field_profile is not None)
+            box.setEnabled(idle and not derived)
+            box.setVisible(not derived)
+            self.xy_input_labels[key].setVisible(not derived)
+        self.xy_settle.setEnabled(idle)
+        if mode == 2 or self.pending_point:
+            self.btn_scan.setEnabled(False)
         self.btn_xy_preview.setEnabled(idle and bool(self.camera_diagnostic_data.get("width")))
+        if self.xy_preview_plan and not self.scan_active:
+            p = self.control_thread.position_snapshot()
+            if (self.xy_preview_plan["xy_start_context"] != [p.get(k) for k in
+                    ("xy_connection_id", "xy_coordinate_id", "view_context_id")]
+                    or self.xy_preview_plan["xy_start_mm"] != p.get("xy_position_mm")):
+                self.clear_xy_preview()
         self.xy_range_confirm.setEnabled(idle and self.xy_preview_plan is not None)
         active = self.scan_panel.runs.get(self.scan_panel.active_run_id)
         z_selected = bool(active and active["run"].get("scan_kind", "z") == "z")
@@ -751,7 +1074,7 @@ class MainWindow(QMainWindow):
             focus_text = f"已确认固定 Z：{self.xy_focus_source['target_steps']:+d} 脉冲\n"
             if self.xy_preview_plan is None:
                 raise ValueError("请先预览 XY 路线")
-            if self.xy_preview_plan != self.xy_plan_from_inputs():
+            if not same_xy_route(self.xy_plan_from_inputs(), self.xy_preview_plan):
                 raise ValueError("参数已改变，请重新预览路线")
             check_xy_plan_position(self.xy_preview_plan, position, position["xy_connection_id"])
             ready = (self.xy_range_confirm.isChecked() and not self.control_busy and not self.camera_locked
@@ -774,10 +1097,16 @@ class MainWindow(QMainWindow):
     def confirm_fixed_z(self):
         try:
             entry, position = self.record_action_context()
-            source = make_xy_focus(entry["run"], entry["records"].values(), position)
+            source = make_xy_focus(entry["run"], entry["records"].values(), position, self.last_revisit)
             selected = self.scan_panel.selected_sample_id
             if selected != source["sample_id"]:
                 raise ValueError("请先显式选择本轮最高分点并核对当前画面")
+            if self.area_mode.currentIndex() == 1:
+                cal.corner_bounds(self.xy_points[1], cal.point_context(position, self.camera_diagnostic_data))
+                if source["corner_ids"] != [p["request_id"] for p in self.xy_points[1]]:
+                    raise ValueError("请先取完四角，再靠近首点做 Z 扫描")
+            if (self.area_mode.currentIndex() == 1 or self.field_profile) and not source["explicit_revisit"]:
+                raise ValueError("请先点击“返回此位置”完成显式回位")
             self.xy_focus_source = source
             self.xy_focus_label.setToolTip(f"来源：{source['run_id']}\n点号：{source['sample_id']}\n最高分：{source['focus_score']}")
             self.scan_status.setText(f"已确认 Z {source['target_steps']:+d} 固定；XY 采集中不发送 Z 运动")
@@ -787,10 +1116,11 @@ class MainWindow(QMainWindow):
         self.update_xy_controls()
 
     def preview_xy_route(self):
+        self.clear_xy_preview()
         try:
             plan = self.xy_plan_from_inputs()
         except (ValueError, KeyError, TypeError) as error:
-            self.scan_status.setText("XY 路线无效：" + str(error))
+            self.xy_focus_label.setText("XY 路线无效：" + str(error))
             return
         self.xy_preview_plan = copy.deepcopy(plan)
         self.xy_range_confirm.setChecked(False)
@@ -798,20 +1128,39 @@ class MainWindow(QMainWindow):
             self.xy_route_dialog.close()
         dialog = QDialog(self)
         dialog.setWindowTitle("XY 蛇形路线预览（不移动）")
-        dialog.resize(620, 420)
+        dialog.resize(720, 570)
         layout = QVBoxLayout(dialog)
+        steps = plan["planned_steps_mm"]
+        end = " / ".join(f"{steps[a][-1]:.4f}" if steps[a] else "无" for a in "xy")
+        start = plan["xy_start_mm"]
+        first = plan["targets"][0]
+        origin = f"({start['x_mm']:.4f}, {start['y_mm']:.4f})" if start else "未回读"
+        coverage = "手填步长，未按标定估算重叠"
+        if plan["field_geometry"]:
+            w, h = plan["field_of_view_mm"]
+            ratios = plan["planned_overlap"]
+            actual = " / ".join(f"{min(ratios[a]):.1%}" if ratios[a] else "无" for a in "xy")
+            coverage = (f"内接台轴画幅 {w:.4f} × {h:.4f} mm，目标重叠 {plan['overlap_target']:.2%}，"
+                        f"规划最小面积重叠 X / Y {actual}（未配准）")
+        duration = ("缺少速度、起点或曝光，无法估时" if not plan["estimate"] else
+                    f"粗估 {plan['estimate']['seconds']:.1f} s，按轴速、停稳、曝光等待及三帧估算，不含加减速、通信和写盘")
         summary = QLabel(f"{plan['rows']} 行 × {plan['columns']} 列，共 {plan['target_count']} 张\n"
             f"X {plan['x_min_mm']:.4f}…{plan['x_max_mm']:.4f} mm，步长 {plan['x_step_mm']:.4f} mm\n"
             f"Y {plan['y_min_mm']:.4f}…{plan['y_max_mm']:.4f} mm，步长 {plan['y_step_mm']:.4f} mm\n"
-            "列号按 X 从小到大，行号按 Y 从小到大；换行时反向拍摄。\n"
-            "步长须按实际视野设置以试采约一半重叠；尚未进行视野标定。")
+            f"末段 X / Y {end} mm。{coverage}\n{duration}\n"
+            f"首段 {origin} → ({first['x_mm']:.4f}, {first['y_mm']:.4f}) mm\n"
+            "请确认首段路径和整个台轴矩形均无障碍。四角外接矩形可能包含样品外区域，画幅覆盖不代表可安全通行。")
         summary.setWordWrap(True)
         layout.addWidget(summary)
         route = XYRouteView()
-        route.setFixedHeight(240)
+        route.setMinimumHeight(210)
+        route.setMaximumHeight(900)
+        route.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        route.setToolTip("平面投影示意，首段按起点和目标连线表示。请核实整个矩形及到首点的路径。")
         route.targets = copy.deepcopy(plan["targets"])
-        route.caption = "蛇形路线 · 数字为拍摄顺序 · 灰色为计划点"
-        layout.addWidget(route)
+        route.preview = plan
+        route.caption = "蛇形顺序 · 橙线为首段示意 · 蓝框为首点有效画幅（已标定时）· 青色为取样角"
+        layout.addWidget(route, stretch=1)
         close = QDialogButtonBox(QDialogButtonBox.Close)
         close.button(QDialogButtonBox.Close).setText("关闭")
         close.rejected.connect(dialog.close)
@@ -825,7 +1174,7 @@ class MainWindow(QMainWindow):
             return
         try:
             plan = self.xy_plan_from_inputs()
-            if plan != self.xy_preview_plan or not self.xy_range_confirm.isChecked():
+            if not same_xy_route(plan, self.xy_preview_plan) or not self.xy_range_confirm.isChecked():
                 raise ValueError("请先预览路线并确认区域、路径和位置容差")
             position = self.control_thread.position_snapshot()
             check_xy_focus(self.xy_focus_source, position)
@@ -833,6 +1182,8 @@ class MainWindow(QMainWindow):
             if not self.scan_output.text().strip():
                 raise ValueError("请先选择输出目录")
             config = {key: box.value() for key, box in self.xy_scan_boxes.items()}
+            config.update(plan, field_confirmed=self.field_confirm.isChecked(),
+                          xy_camera=copy.deepcopy(self.camera_diagnostic_data))
             config.update(position=position, focus_source=copy.deepcopy(self.xy_focus_source), range_confirmed=True,
                 settle_ms=self.xy_settle.value(), width=self.camera_diagnostic_data.get("width", 0),
                 height=self.camera_diagnostic_data.get("height", 0), roi=copy.deepcopy(self.roi),
@@ -983,15 +1334,26 @@ class MainWindow(QMainWindow):
 
     def on_roi_mode(self, checked):
         if checked:
+            self.btn_field_box.setChecked(False)
             self.scan_panel.btn_expand.setChecked(False)
         else:
             self.roi_start = None
             self.roi_band.hide()
 
+    def on_field_box(self, checked):
+        if checked:
+            self.btn_roi.setChecked(False)
+            self.scan_panel.btn_expand.setChecked(False)
+        else:
+            self.roi_start = None
+            self.roi_band.hide()
+        self.update_xy_controls()
+
     def use_full_roi(self):
         if self.scan_active:
             return
         self.roi = None
+        self.clear_xy_preview()
         self.btn_roi.setChecked(False)
         self.roi_label.setText("ROI：全图")
         if self.current_frame is not None:
@@ -999,7 +1361,7 @@ class MainWindow(QMainWindow):
         self.update_scan_plan()
 
     def start_scan(self):
-        if self.scan_active or self.closing:
+        if self.scan_active or self.closing or self.pending_point or self.area_mode.currentIndex() == 2:
             return
         if not self.scan_output.text().strip():
             self.scan_status.setText("请先选择输出目录")
@@ -1015,6 +1377,12 @@ class MainWindow(QMainWindow):
         if self.fine_scan_source:
             config.update(parent_run_id=self.fine_scan_source["run_id"], parent_selection=copy.deepcopy(self.fine_scan_source))
         try:
+            if self.area_mode.currentIndex() == 1:
+                position = self.control_thread.position_snapshot()
+                bounds = cal.corner_bounds(self.xy_points[1], cal.point_context(position, self.camera_diagnostic_data))
+                check_xy_plan_position({**bounds, "targets": [{"x_mm": bounds["x_min_mm"], "y_mm": bounds["y_min_mm"]}]},
+                                       position, position["xy_connection_id"])
+                config["xy_corner_ids"] = [p["request_id"] for p in self.xy_points[1]]
             make_scan_plan(config["a_steps"], config["b_steps"], config["interval_steps"], config["width"], config["height"], config["roi"])
             check_fine_scan(config, self.control_thread.position_snapshot())
         except ValueError as error:
@@ -1046,7 +1414,11 @@ class MainWindow(QMainWindow):
                 self.scan_panel.btn_expand.setChecked(True)
 
     def on_scan_result(self, result):
+        self.last_revisit = None
+        self.xy_focus_source = None
         if result.get("kind") == "revisit":
+            if result["status"] == "completed" and result.get("source_run_id") and type(result.get("sample_id")) is int:
+                self.last_revisit = (result["source_run_id"], result["sample_id"])
             name = {"completed": "完成", "cancelled": "已取消", "failed": "失败"}[result["status"]]
             target = result.get("target_steps")
             target_text = f"{target:+d}" if type(target) is int else "未确认"
@@ -1085,27 +1457,33 @@ class MainWindow(QMainWindow):
         else:
             self.end_jog()
 
-    def end_jog(self):
+    def end_jog(self, stop=True):
         self.jog_timer.stop()
         if self.jog_button is not None:
             button = self.jog_button
             self.jog_button = None
-            self.control_thread.stop_motion()
+            if stop:
+                self.control_thread.stop_motion()
             button.setDown(False)
 
     def stop_movement(self):
+        if self.pending_point:
+            self.pending_point = None
+            self.field_message.setText("取点已取消")
+            self.update_xy_controls()
         if self.scan_active:
             self.scan_thread.cancel_task()
             self.scan_status.setText(("回位" if self.scan_thread.task_kind == "revisit" else "扫描") + "：正在停止，等待当前动作收尾")
-        self.end_jog()
+        self.end_jog(stop=False)
         self.control_thread.stop_motion()
         self.camera_thread.cancel_capture()
-        self.on_text("已请求停止；Z 将走完当前短段后停止")
+        self.on_text("已请求全局停止，等待控制器确认" if self.control_thread.z_backend == "g474"
+                     else "已请求停止；Z 将走完当前短段后停止")
 
     def eventFilter(self, watched, event):
         if watched is self.video_label and event.type() == QEvent.Resize and self.current_frame is not None:
             self.on_frame(self.current_frame)
-        if (watched is self.video_label and self.btn_roi.isChecked()
+        if (watched is self.video_label and (self.btn_roi.isChecked() or self.btn_field_box.isChecked())
                 and not self.scan_active and self.current_frame is not None):
             if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
                 self.roi_start = event.pos()
@@ -1118,14 +1496,26 @@ class MainWindow(QMainWindow):
             if event.type() == QEvent.MouseButtonRelease and self.roi_start is not None:
                 start = self.roi_start
                 try:
-                    self.roi = roi_from_drag((start.x(), start.y()), (event.x(), event.y()),
+                    rect = roi_from_drag((start.x(), start.y()), (event.x(), event.y()),
                         (self.video_label.width(), self.video_label.height()),
                         (self.current_frame.shape[1], self.current_frame.shape[0]),
                         (self.video_label.pixmap().width(), self.video_label.pixmap().height()))
-                    self.roi_label.setText("ROI：" + ", ".join(map(str, self.roi)) + "（原图像素）")
+                    if self.btn_field_box.isChecked():
+                        x, y, rw, rh = rect
+                        height, width = self.current_frame.shape[:2]
+                        cx, cy = (width-1)/2, (height-1)/2
+                        if not x < cx < x+rw-1 or not y < cy < y+rh-1:
+                            raise ValueError("有效区须包围画面中心，请重新框选")
+                        self.field_rect = rect
+                        self.clear_points()
+                    else:
+                        self.roi = rect
+                        self.roi_label.setText("ROI：" + ", ".join(map(str, self.roi)) + "（原图像素）")
+                        self.clear_xy_preview()
                 except ValueError as error:
-                    self.roi_label.setText(str(error))
+                    (self.field_message if self.btn_field_box.isChecked() else self.roi_label).setText(str(error))
                 self.btn_roi.setChecked(False)
+                self.btn_field_box.setChecked(False)
                 self.on_frame(self.current_frame)
                 self.update_scan_plan()
                 return True
@@ -1145,6 +1535,7 @@ class MainWindow(QMainWindow):
         return super().eventFilter(watched, event)
 
     def on_frame(self, frame):
+        first = self.current_frame is None
         self.current_frame = frame
         rgb = cv.cvtColor(frame, cv.COLOR_BGR2RGB)
         h, w, ch = rgb.shape
@@ -1160,8 +1551,32 @@ class MainWindow(QMainWindow):
             painter.drawRect(round(x * pixmap.width() / w), round(y * pixmap.height() / h),
                              round(width * pixmap.width() / w), round(height * pixmap.height() / h))
             painter.end()
+        mode = self.area_mode.currentIndex()
+        if (mode == 1 or mode == 2 and self.field_rect) and (w, h) == (
+                self.camera_diagnostic_data.get("width"), self.camera_diagnostic_data.get("height")):
+            points = cal.sights({"width": w, "height": h}, self.field_rect if mode == 2 else None)
+            painter = QPainter(pixmap)
+            if mode == 2:
+                x, y, rw, rh = self.field_rect
+                painter.setPen(QPen(QColor("#00edff"), 1, Qt.DashLine))
+                painter.drawRect(round((x+.5)*pixmap.width()/w-.5), round((y+.5)*pixmap.height()/h-.5),
+                                 round((rw-1)*pixmap.width()/w), round((rh-1)*pixmap.height()/h))
+            for i, (u, v) in enumerate(points if mode == 2 else points[:1]):
+                x = round((u+.5)*pixmap.width()/w-.5)
+                y = round((v+.5)*pixmap.height()/h-.5)
+                color = "#54ff89" if mode == 2 and self.xy_points[2][i] else "#00edff"
+                for pen in (QPen(QColor("#111111"), 3), QPen(QColor(color), 1)):
+                    painter.setPen(pen)
+                    painter.drawLine(x-11, y, x+11, y)
+                    painter.drawLine(x, y-11, x, y+11)
+                if mode == 2:
+                    painter.drawText(x+5 if i not in (1, 2) else x-16, y+18 if i < 2 else y-7, str(i+1))
+            painter.end()
         self.video_label.setPixmap(pixmap)
         self.btn_roi.setEnabled(not self.scan_active and not self.closing)
+        self.btn_field_box.setEnabled(not self.scan_active and not self.closing)
+        if first:
+            self.update_xy_controls()
 
     def refresh_preview(self):
         frame = self.camera_thread.take_preview_frame()
@@ -1198,7 +1613,7 @@ class MainWindow(QMainWindow):
 
 
 def choose_settings():
-    """启动时说明单位，并分别选择相机模式、ASI 和 Arduino 串口。"""
+    """G474 共用一个端口；旧 ASI/UNO 仍分别记住各自端口。"""
     saved = {}
     try:
         data = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -1211,14 +1626,14 @@ def choose_settings():
     dialog.setMinimumWidth(530)
     layout = QVBoxLayout(dialog)
     note = QLabel(
-        "XY 使用 ASI MS-2000，输入距离（mm）；Z 使用 Arduino，输入步数。\n"
-        "XY 可选 G474 v1 转发或 PC 直连 ASI，一次只连接一种链路。\n"
-        "两套单位暂不统一，请分别选择串口，不可选同一个。\n"
-        "XY 初始沿用 ASI 当前速度，可分别设置 X/Y 速度（mm/s）。\n"
-        "XY 八方向长按移动，松开停止；单次限 5 秒或每轴 5 mm。\n"
-        "Z 沿用固件约 1000 步/秒，松开后走完当前最多 50 步。\n"
-        "请先确认方向和可用行程。\n"
-        "串口号会自动记住；可留空仅查看相机。\n"
+        "XY 输入距离（mm），Z 输入步数（整数脉冲），两套单位暂不统一。\n"
+        "G474 的 XY/Z 共用下方一个端口；一次只执行一个运动任务。\n"
+        "Z 来源需明确选择；功能检测不代表 Z 实物接通。\n"
+        "人工核对 Z 接线和当前位置后，点击“建立零参考”，不是机械回零。\n"
+        "G474 连接后读取 XY 实际参数；需要时手动应用 5 mm/s、100 ms 默认值。\n"
+        "Z 约 1000 脉冲/s，长按松开请求停止。\n"
+        "兼容 PC 直连 ASI 和独立旧 UNO；旧 UNO 每段最多 50 步。\n"
+        "串口和来源会记住；不启用 Z 时可单独控制 XY。\n"
         "连接前请关闭占用串口的其他程序。"
     )
     note.setWordWrap(True)
@@ -1249,10 +1664,31 @@ def choose_settings():
     backend = saved.get("xy_backend", "asi" if isinstance(old_port, str) and old_port.strip() else "g474")
     backend_box.setCurrentIndex(max(0, backend_box.findData(backend)))
     form.addRow("XY 连接方式", backend_box)
+    z_backend_box = QComboBox()
+    z_backend_box.setObjectName("zBackend")
+    z_backend_box.addItem("不启用 Z（可单独使用 XY）", "none")
+    z_backend_box.addItem("共用 G474 端口（接线/参考需人工确认）", "g474")
+    z_backend_box.addItem("旧 UNO · 独立串口（兼容方式）", "uno")
+    old_z = saved.get("z_port")
+    z_backend = saved.get("z_backend", "uno" if isinstance(old_z, str) and old_z.strip() else "none")
+    z_backend_box.setCurrentIndex(max(0, z_backend_box.findData(z_backend)))
+    form.addRow("Z 来源", z_backend_box)
     layout.addLayout(form)
     offline_box = QCheckBox("离线浏览（不连接相机与串口）")
     offline_box.setObjectName("offlineBrowse")
-    offline_box.toggled.connect(lambda checked: [box.setEnabled(not checked) for box in (mode_box, xy_box, z_box, backend_box)])
+    def refresh_sources():
+        if backend_box.currentData() != "g474" and z_backend_box.currentData() == "g474":
+            z_backend_box.setCurrentIndex(z_backend_box.findData("none"))
+        use_uno = z_backend_box.currentData() == "uno"
+        form.labelForField(z_box).setVisible(use_uno)
+        z_box.setVisible(use_uno)
+        form.labelForField(xy_box).setText("G474 共用串口" if backend_box.currentData() == "g474" else "ASI 串口")
+        for box in (mode_box, xy_box, z_box, backend_box, z_backend_box):
+            box.setEnabled(not offline_box.isChecked())
+    backend_box.currentIndexChanged.connect(refresh_sources)
+    z_backend_box.currentIndexChanged.connect(refresh_sources)
+    offline_box.toggled.connect(refresh_sources)
+    refresh_sources()
     layout.addWidget(offline_box)
     buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
     buttons.button(QDialogButtonBox.Ok).setText("启动")
@@ -1263,30 +1699,39 @@ def choose_settings():
     while dialog.exec_() == QDialog.Accepted:
         if offline_box.isChecked():
             # 离线进入不改写已经记住的串口，也不把它们传给设备。
-            return mode_box.currentIndex(), "", "", True, backend_box.currentData()
+            return mode_box.currentIndex(), "", "", True, backend_box.currentData(), "none"
         xy_port = xy_box.currentText().strip().upper()
-        z_port = z_box.currentText().strip().upper()
+        z_port = z_box.currentText().strip().upper() if z_backend_box.currentData() == "uno" else ""
         if xy_port and xy_port == z_port:
             QMessageBox.warning(dialog, "串口重复", "XY 和 Z 是不同设备，请选择不同的串口。")
             continue
         try:
             SETTINGS_PATH.write_text(
-                json.dumps({**saved, "xy_port": xy_port, "z_port": z_port,
-                            "xy_backend": backend_box.currentData()}, ensure_ascii=False, indent=2),
+                json.dumps({**saved, "xy_port": xy_port,
+                            "xy_backend": backend_box.currentData(), "z_backend": z_backend_box.currentData(),
+                            "z_port": z_box.currentText().strip().upper()}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except OSError as e:
             QMessageBox.warning(dialog, "设置未保存", f"本次仍可启动，但无法记住串口号：{e}")
-        return mode_box.currentIndex(), xy_port, z_port, False, backend_box.currentData()
+        return mode_box.currentIndex(), xy_port, z_port, False, backend_box.currentData(), z_backend_box.currentData()
     return None
 
 
-def main():
+def main(calibration=False):
     app = QApplication(sys.argv)
     settings = choose_settings()
     if settings is None:
         return
+    lock = QLockFile(QDir.tempPath() + "/origami-microscope-devices.lock")
+    lock.setStaleLockTime(0)
+    if not settings[3] and not lock.tryLock():
+        QMessageBox.warning(None, "设备占用", "请使用已打开窗口的“XY 范围与视野”，或关闭它后再启动。")
+        return
     window = MainWindow(*settings)
+    if calibration and not window.offline:
+        window.area_mode.setCurrentIndex(2)
+        window.setWindowTitle("人工视野标定 · 显微成像与 XYZ 控制")
     window.show()
     sys.exit(app.exec_())
 

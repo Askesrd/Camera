@@ -12,6 +12,7 @@ from pathlib import Path
 
 import cv2 as cv
 import numpy as np
+import Calibration as cal
 from PyQt5.QtCore import QThread, Qt, pyqtSignal
 
 from Control import MAX_Z_MOVE_STEPS, MAX_XY_MOVE_MM, Z_CHUNK_STEPS, Z_REFERENCE_FIELDS, check_z_target, xy_units
@@ -50,13 +51,15 @@ def best_focus_point(run, records):
     return max(valid, key=lambda r: (r["focus_score"], -r["sample_id"]))
 
 
-def make_xy_focus(run, records, position):
+def make_xy_focus(run, records, position, revisit=None):
     record = best_focus_point(run, records)
     target = point_target(run, record)
     check_z_target(position, target, run)
     if position["z_command_steps"] != target:
         raise ValueError("请先显式返回本轮最高分的有效采样点，再确认固定 Z")
     return {"run_id": run["run_id"], "sample_id": record["sample_id"], "target_steps": target,
+            "explicit_revisit": revisit == (run["run_id"], record["sample_id"]),
+            "corner_ids": run.get("xy_corner_ids"),
             "focus_score": record["focus_score"], "context": {key: run.get(key) for key in Z_REFERENCE_FIELDS}}
 
 
@@ -106,10 +109,72 @@ def make_xy_plan(x_min, x_max, y_min, y_max, x_step, y_step, width, height, roi=
         "disk_estimate_bytes": math.ceil(raw * 1.1) + count * 16384 + 1048576}
 
 
+def make_xy_job(config, position, camera):
+    """预览与扫描共用。重新从原始四角和标定生成几何，禁止沿用旧预览的起点。"""
+    data = dict(config)
+    corners = data.get("xy_corners")
+    field = data.get("field_calibration")
+    overlap = data.get("overlap_target", 0.5)
+    geometry = None
+    if corners is not None or field is not None:
+        if (camera.get("width"), camera.get("height"), camera.get("mode")) != (
+                data["width"], data["height"], data["mode"]):
+            raise ValueError("相机尺寸或图像模式已改变")
+        if corners is not None:
+            data.update(cal.corner_bounds(corners, cal.point_context(position, camera)))
+        if field is not None:
+            field = cal.check_field(field, camera, data.get("optical_magnification", ""))
+            if data.get("field_confirmed") is not True:
+                raise ValueError("请核对相机、倍率和安装方向，并确认标定")
+            geometry = cal.field_geometry(field, overlap)
+            data["x_step_mm"], data["y_step_mm"] = geometry["step_mm"]
+    plan = make_xy_plan(*(data[k] for k in ("x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm",
+                        "x_step_mm", "y_step_mm", "width", "height")), data.get("roi"))
+    start = position.get("xy_position_mm")
+    steps, fractions = {}, {}
+    for axis in ("x", "y"):
+        key = axis + "_mm"
+        coords = sorted({xy_units(p[key]) for p in plan["targets"]})
+        steps[axis] = [(b-a)/10000 for a, b in zip(coords, coords[1:])]
+        if field:
+            fractions[axis] = [cal.overlap_fraction(field, d if axis == "x" else 0, d if axis == "y" else 0)
+                               for d in steps[axis]]
+    estimate = None
+    speeds = position.get("xy_speed_mm_s") or {}
+    exposure = data.get("exposure_us")
+    if (start and exposure and exposure > 0 and all(speeds.get(a, 0) > 0 for a in "XY")):
+        prev = start
+        travel = 0
+        for p in plan["targets"]:
+            travel += max(abs(p[k]-prev[k])/speeds[a] for k, a in (("x_mm","X"), ("y_mm","Y")))
+            prev = p
+        per_tile = data.get("settle_ms", 200)/1000 + math.ceil(max(200, 2*exposure/1000))/1000 + 3*exposure/1e6
+        estimate = {"seconds": travel + plan["target_count"] * per_tile, "travel_s": travel,
+                    "per_tile_s": per_tile, "speed_mm_s": dict(speeds), "requested_us": exposure}
+    plan.update(xy_corners=copy.deepcopy(corners), field_calibration=field, field_geometry=geometry,
+                field_of_view_mm=geometry["inner_mm"] if geometry else None,
+                optical_magnification=field["magnification"] if field else None,
+                overlap_target=overlap, overlap_verified=False, planned_steps_mm=steps,
+                planned_overlap=fractions, estimate=estimate, xy_start_mm=copy.deepcopy(start),
+                xy_start_context=[position.get(k) for k in ("xy_connection_id", "xy_coordinate_id", "view_context_id")],
+                xy_camera_stream=camera.get("camera_stream_id"), xy_preview_roi=copy.deepcopy(data.get("roi")),
+                preview_settle_ms=data.get("settle_ms", 200), preview_tolerance_mm=data.get("xy_tolerance_mm"))
+    return plan
+
+
+def same_xy_route(plan, preview):
+    # 自动曝光的实时波动只改变粗估时间。开始时会重新按本轮曝光计算并保存。
+    return preview is not None and all(preview.get(k) == v for k, v in plan.items() if k != "estimate")
+
+
 def check_xy_plan_position(plan, position, connection_id):
     xy = position.get("xy_position_mm")
     if (not position.get("xy_ready") or position.get("xy_connection_id") != connection_id or not isinstance(xy, dict)):
         raise ValueError("XY 未就绪、位置未确认或连接已改变，请重新核对并预览路线")
+    if position.get("xy_backend") == "g474":
+        profile = position.get("xy_profile") or {}
+        if any(not profile.get(f"RS_{axis}", 0) & 0x02 for axis in ("X", "Y")):
+            raise ValueError("XY 采集要求 X、Y 双轴使能（AXIS_DISABLED）")
     x, y = xy_units(xy.get("x_mm")), xy_units(xy.get("y_mm"))
     if not (xy_units(plan["x_min_mm"]) <= x <= xy_units(plan["x_max_mm"])
             and xy_units(plan["y_min_mm"]) <= y <= xy_units(plan["y_max_mm"])):
@@ -121,7 +186,8 @@ def check_xy_plan_position(plan, position, connection_id):
 
 def check_xy_capture(position, confirmed):
     if (not position.get("xy_ready") or position.get("xy_position_mm") != confirmed.get("xy_position_mm")
-            or any(position.get(key) != confirmed.get(key) for key in ("xy_connection_id", "view_context_id"))):
+            or any(position.get(key) != confirmed.get(key) for key in
+                   ("xy_connection_id", "xy_session", "xy_coordinate_id", "view_context_id"))):
         raise ValueError("DONE 后 XY 连接、视野或位置已改变，本点不提交")
 
 
@@ -272,19 +338,18 @@ class ScanThread(QThread):
                     if not device.running:
                         raise RuntimeError("控制器或相机线程已退出")
                     continue
-                if not cleanup and (self.cancelled.is_set() or result["status"] == "cancelled"):
-                    if source == "control" and result.get("command") == "xy_to":
-                        self.last_motion_result = {key: result.get(key) for key in
-                            ("wire_request_id", "stop_request_id", "wire_status", "wire_error_code", "stop_error_code",
-                             "status", "error", "xy_readback_mm", "motion_outcome_unknown", "write_uncertain",
-                             "stop_confirmed", "resync_status", "stop_error")}
+                cancelled = not cleanup and (self.cancelled.is_set() or result["status"] == "cancelled")
+                motion_result = source == "control" and result.get("command") in ("xy_to", "z_to")
+                if motion_result and (cancelled or result["status"] != "completed"):
+                    self.last_motion_result = {key: result.get(key) for key in
+                        ("request_id", "wire_request_id", "stop_request_id", "wire_status", "wire_error_code",
+                         "stop_error_code", "status", "error", "target_xy_mm", "xy_start_mm", "xy_readback_mm",
+                         "xy_readback_source", "xy_error_code", "xy_diagnostic_error", "motion_outcome_unknown",
+                         "write_uncertain", "stop_confirmed", "resync_status", "stop_error",
+                         "emitted_steps", "count_exact", "z_report")}
+                if cancelled and not (motion_result and result["status"] == "error"):
                     raise InterruptedError("任务已取消")
                 if result["status"] != "completed":
-                    if source == "control" and result.get("command") == "xy_to":
-                        self.last_motion_result = {key: result.get(key) for key in
-                            ("wire_request_id", "stop_request_id", "wire_status", "wire_error_code", "stop_error_code",
-                             "status", "error", "xy_readback_mm", "motion_outcome_unknown", "write_uncertain",
-                             "stop_confirmed", "resync_status", "stop_error")}
                     raise RuntimeError(result.get("error") or "设备没有返回有效完成结果")
                 return result
             raise TimeoutError("等待设备的结构化结果超时，未发送下一步")
@@ -329,8 +394,15 @@ class ScanThread(QThread):
             if config.get("approach_steps", 0) != 0:
                 raise ValueError("同向接近尚未启用，请使用 0 脉冲")
             if xy_scan:
-                plan = make_xy_plan(*(config[key] for key in ("x_min_mm", "x_max_mm", "y_min_mm", "y_max_mm",
-                    "x_step_mm", "y_step_mm", "width", "height")), config.get("roi"))
+                plan = make_xy_job(config, position, config.get("xy_camera", {}))
+                if "targets" in config and any(config.get(k) != v for k, v in plan.items()):
+                    raise ValueError("预览后路线或起点已改变，请重新确认")
+                if plan["xy_corners"] is not None or plan["field_calibration"] is not None:
+                    if "targets" not in config or not config["focus_source"].get("explicit_revisit"):
+                        raise ValueError("请预览并显式回到本轮最高分点后再确认固定 Z")
+                    if plan["xy_corners"] is not None and config["focus_source"].get("corner_ids") != [
+                            p["request_id"] for p in plan["xy_corners"]]:
+                        raise ValueError("四角已改变，请重新做 Z 扫描并回位")
                 tolerance = config.get("xy_tolerance_mm")
                 if (type(tolerance) not in (int, float) or not math.isfinite(tolerance)
                         or not 0 <= tolerance <= 1 or not config.get("range_confirmed")):
@@ -371,7 +443,9 @@ class ScanThread(QThread):
             if xy_scan:
                 check_xy_focus(config.get("focus_source"), snapshot)
                 check_xy_plan_position(plan, snapshot, position["xy_connection_id"])
-                if snapshot["view_context_id"] != position["view_context_id"]:
+                if (snapshot["view_context_id"] != position["view_context_id"]
+                        or snapshot.get("xy_coordinate_id") != position.get("xy_coordinate_id")
+                        or snapshot.get("xy_position_mm") != plan["xy_start_mm"]):
                     raise ValueError("XY 起始视野已改变，请重新确认固定 Z")
             else:
                 check_fine_scan(config, snapshot)
@@ -413,7 +487,9 @@ class ScanThread(QThread):
                     or not 0 < capture_info["timeout_seconds"] <= 600):
                 raise ValueError("相机未确认自动取帧策略及等待期限，未发送运动")
             run.update(camera_id=diagnostic["camera_id"], camera_model=diagnostic.get("camera_model"),
-                position_source="acknowledged_command_steps",
+                position_source=position.get("position_source", "acknowledged_command_steps"),
+                z_position_source=position.get("position_source", "acknowledged_command_steps"),
+                z_backend=position.get("z_backend", "uno"),
                 sdk_version=diagnostic["sdk_version"], camera_stream_id=diagnostic["camera_stream_id"],
                 pixel_format=diagnostic["pixel_format"], camera_diagnostic=diagnostic,
                 exposure_readback_us=readback["real_exposure_us"], gain_readback_percent=readback["gain_percent"],
@@ -425,9 +501,12 @@ class ScanThread(QThread):
                 started_at=datetime.now(timezone.utc).isoformat(), status="running")
             if xy_scan:
                 run.update(fixed_z_steps=snapshot["z_command_steps"], xy_tolerance_calibrated=False,
-                    xy_settle_calibrated=False, position_source="asi_xy_readback_with_fixed_z_command",
-                    overlap_target=0.5, overlap_verified=False, field_of_view_mm=None, optical_magnification=None)
+                    xy_settle_calibrated=False, position_source="asi_xy_readback_with_fixed_z_command")
+                if plan["xy_corners"] is not None or plan["field_calibration"] is not None:
+                    if make_xy_job(config, snapshot, diagnostic) != plan:
+                        raise ValueError("相机、标定或取点环境已改变，未开始运动")
                 check_xy_focus(config["focus_source"], self.control.position_snapshot())
+                previous_xy = snapshot
             write_json(self.run_dir / "run.json", run)
             self.prepared.emit({"run": copy.deepcopy(run), "run_dir": str(self.run_dir)})
             current = snapshot["z_command_steps"]
@@ -450,9 +529,11 @@ class ScanThread(QThread):
                         raise ValueError("预计 XY 移动超过 600 秒，请减小步长或提高速度")
                     motion_timeout = expected_motion + 16
                     moved = self.request("control", lambda req: self.control.request_xy_move(target["x_mm"], target["y_mm"],
-                        req, self.owner, position), motion_timeout)
+                        req, self.owner, previous_xy), motion_timeout)
+                    previous_xy = moved["position"]
                     xy_readback = moved.get("xy_readback_mm")
-                    run["failed_point"].update(xy_readback_mm=xy_readback, motion_request_id=moved.get("wire_request_id"))
+                    run["failed_point"].update(xy_readback_mm=xy_readback, xy_readback_source=moved.get("xy_readback_source"),
+                                               control_request_id=moved.get("request_id"), motion_request_id=moved.get("wire_request_id"))
                     if (moved.get("command") != "xy_to" or moved.get("wire_status") != "DONE"
                             or moved.get("target_xy_mm") != {key: target[key] for key in ("x_mm", "y_mm")}
                             or not isinstance(xy_readback, dict)):
@@ -522,7 +603,11 @@ class ScanThread(QThread):
                 index = sorted(range(3), key=lambda i: (scores[i], i))[1]
                 record = {"run_id": self.owner, "sample_id": sample_id, "request_id": captured["request_id"],
                     "z_reference_id": position["z_reference_id"], "target_steps": z_target,
-                    "acknowledged_steps": current, "position_source": "acknowledged_command_steps",
+                    "acknowledged_steps": current, "position_source": position.get("position_source", "acknowledged_command_steps"),
+                    "z_position_source": position.get("position_source", "acknowledged_command_steps"),
+                    "z_backend": position.get("z_backend", "uno"),
+                    "z_motion_request_id": moved.get("wire_request_id"),
+                    "z_motion_report": moved.get("z_report"),
                     "estimated_z_um": z_target * position["lead_mm"] * 1000 / position["pulses_per_rev"] / position["gear_ratio"],
                     "motion_finished_monotonic_ns": moved["finished_monotonic_ns"],
                     "settled_monotonic_ns": settled, "roi": config.get("roi"),
@@ -567,10 +652,17 @@ class ScanThread(QThread):
                    or (self.camera_owned and self.camera.camera_busy)) and time.monotonic() < deadline:
                 time.sleep(0.02)
             if run is not None:
+                if not xy_scan and self.last_motion_result:
+                    run["motion_failure"] = self.last_motion_result
                 if xy_scan and run.get("failed_point") is not None:
                     run["failed_point"]["error"] = error
                     if self.last_motion_result:
-                        run["failed_point"]["motion_result"] = self.last_motion_result
+                        fault = self.last_motion_result
+                        run["failed_point"].update(motion_result=fault, control_request_id=fault["request_id"],
+                                                   motion_request_id=fault["wire_request_id"])
+                        if fault["xy_readback_mm"] is not None:
+                            run["failed_point"].update(xy_readback_mm=fault["xy_readback_mm"],
+                                                       xy_readback_source=fault["xy_readback_source"])
                 # JSONL 可能已提交而 run.json 更新失败；最终计数只认完整行。
                 try:
                     recovered, records, issues = read_run(self.run_dir, verify_images=False)

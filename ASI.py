@@ -17,6 +17,10 @@ CONNECTION_MESSAGE = None
 POSITION_SOURCE = "direct_asi_readback"
 
 
+class PositionBusyError(RuntimeError):
+    """读坐标前的 STATUS 明确返回了 B。"""
+
+
 def xy_units(value):
     """整数 ASI 单位用于规划，避免步长累加后浮点漂移。"""
     if type(value) not in (int, float) or not math.isfinite(value):
@@ -78,16 +82,22 @@ def reconnect(control):
 
 
 def read_position(control, after_stop=False):
-    if control.send_xy("/") != "N":
-        raise RuntimeError("ASI 尚未空闲，不能读取成对坐标")
+    status = control.send_xy("/")
+    if status == "B":
+        raise PositionBusyError("ASI 尚未空闲，不能读取成对坐标")
+    if status != "N":
+        raise RuntimeError(f"ASI 读取坐标前的忙闲回复异常：{status!r}")
     positions = {}
     for axis in ("X", "Y"):
         reply = control.send_xy(f"W {axis}")
         parts = reply.split()
         if len(parts) != 2 or parts[0] != ":A":
             raise RuntimeError(f"ASI 位置回复异常：{reply}")
-        position = float(parts[1]) / XY_UNITS_PER_MM
-        xy_units(position)
+        try:
+            position = float(parts[1]) / XY_UNITS_PER_MM
+            xy_units(position)
+        except ValueError as error:
+            raise RuntimeError(f"ASI {axis} 坐标回复异常：{reply!r}") from error
         positions[axis.lower() + "_mm"] = position
     return positions
 
@@ -159,6 +169,7 @@ def move_relative(control, axis, distance_mm):
     control.view_context_id = uuid.uuid4().hex  # 已尝试 XY 移动，错误后也不能沿用旧视野
     completed = False
     try:
+        control.xy_motion_result["motion_write_started"] = True
         reply = control.send_xy("R " + " ".join(parts))
         if reply != ":A":
             raise RuntimeError(f"ASI 未接受移动：{reply}")
@@ -178,6 +189,7 @@ def move_relative(control, axis, distance_mm):
     finally:
         if not completed:
             control.halt_xy()
+            control.xy_motion_result["stop_confirmed"] = True
 
 
 def motion_timeout(control, distances):
@@ -204,7 +216,20 @@ def set_speed(control, axis, value):
 
 
 def finish_manual(control, context, result):
-    control.show_control_info(read_position=True)
+    proof = control.xy_motion_result
+    if context["owner"] != "manual" or not proof.get("motion_write_started"):
+        control.read_xy_position()
+        return
+    if result["status"] == "completed":
+        control.read_manual_xy_position(until_release=True)
+        if not control.cancel_motion.is_set():
+            return
+        control.halt_xy()
+        proof["stop_confirmed"] = True
+        result["status"] = "cancelled"
+    if not proof.get("stop_confirmed"):
+        raise RuntimeError("ASI 停止未确认，无法确认 XY 坐标")
+    control.read_manual_xy_position()
 
 
 def poll_events(control):

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import cv2 as cv
 import numpy as np
+from Calibration import overlap_fraction
 
 
 def write_json(path, data):
@@ -263,6 +264,96 @@ def read_history(directory, cancelled=None, progress=None):
     return {"runs": runs, "issues": issues, "directory": str(root)}
 
 
+def xy_distribution(run, records):
+    """按空间行列输出评分和右/上邻格间距。缺失或未导出的格子留空。"""
+    rows, columns = run["rows"], run["columns"]
+    if (run.get("scan_kind") != "xy" or type(rows) is not int or type(columns) is not int
+            or min(rows, columns) < 1 or rows*columns > 2000):
+        raise ValueError("XY 网格尺寸无效")
+    scores = [[None]*columns for _ in range(rows)]
+    cells = {}
+    for p in records:
+        r, c = p["row"], p["column"]
+        if (p.get("run_id") != run["run_id"] or p.get("capture_status") != "committed"
+                or not 0 <= r < rows or not 0 <= c < columns or (r, c) in cells):
+            raise ValueError("图块身份不符或重复")
+        cells[r, c] = p
+        score = p.get("focus_score")
+        if type(score) in (int, float) and math.isfinite(score):
+            scores[r][c] = score
+    neighbors = []
+    profile = run.get("field_calibration")
+    for (r, c), p in cells.items():
+        for axis, key in (("x", (r, c+1)), ("y", (r+1, c))):
+            other = cells.get(key)
+            if other is None:
+                continue
+            a, b = p["xy_readback_mm"], other["xy_readback_mm"]
+            dx, dy = (round(b[k]-a[k], 4) for k in ("x_mm", "y_mm"))
+            neighbors.append({"axis": axis, "from_sample": p["sample_id"], "to_sample": other["sample_id"],
+                              "dx_mm": dx, "dy_mm": dy, "distance_mm": math.hypot(dx, dy),
+                              "readback_overlap_estimate": overlap_fraction(profile, dx, dy) if profile else None})
+    return {"focus_score_by_row_column": scores, "neighbors": neighbors, "image_registration": False}
+
+
+def export_xy_notes(path, run, records):
+    grid = xy_distribution(run, records)
+    write_json(path / "xy_grid.json", grid)
+    targets = run["targets"]
+    profile = run.get("field_calibration")
+    lines = [f"固定 Z 蛇形采集   {run['rows']} 行 × {run['columns']} 列，包内 {len(records)} 张",
+             "坐标以 ASI 回读为参考，单位 mm。第 0 行为最小 Y，第 0 列为最小 X。首行沿 +X，逐行反向。",
+             "路线图数字从 1 起，CSV 的拍摄顺序、行列从 0 起。绿色为包内图像，灰色为其他计划点。",
+             "橙线是出发位置至首点的示意。台轴外接矩形可能包括样品外区域。",
+             f"起点 {run.get('xy_start_mm')}，固定 Z 指令 {run.get('fixed_z_steps')} 脉冲。",
+             f"位置容差 {run.get('xy_tolerance_mm')} mm，停稳 {run.get('settle_ms')} ms。",
+             f"评分 ROI（不裁切原图） {run.get('roi') or '全图'}。连续取帧时序未实测。",
+             "samples.csv 含每张图的原始文件名、目标和双轴回读。xy_grid.json 的评分按空间行列排列，缺图留空。",
+             "相邻格的步距来自双轴回读，重叠仅按几何估算，未对实拍图像配准。"]
+    for a in ("x", "y"):
+        nominal = run.get(a+"_step_mm")
+        steps = (run.get("planned_steps_mm") or {}).get(a, [])
+        actual = [n["distance_mm"] for n in grid["neighbors"] if n["axis"] == a]
+        limits = f"{min(actual):.5f}…{max(actual):.5f}" if actual else "无相邻回读"
+        lines.append(f"{a.upper()} 计划步长 {nominal}，末段 {steps[-1] if steps else '未记录或单格'}，相邻回读距离 {limits} mm。")
+        ratios = (run.get("planned_overlap") or {}).get(a)
+        if profile and ratios:
+            measured = [n["readback_overlap_estimate"] for n in grid["neighbors"] if n["axis"] == a]
+            estimate = f"{min(measured):.2%}…{max(measured):.2%}" if measured else "无相邻回读"
+            lines.append(f"{a.upper()} 规划面积重叠 {min(ratios):.2%}…{max(ratios):.2%}，回读估算 {estimate}。")
+    if profile:
+        write_json(path / "calibration.json", profile)
+        lines += [f"光路 {profile['magnification']}，有效区 [x,y,w,h] {profile['rect_px']} px。",
+                  f"内接台轴画幅 {run['field_of_view_mm']} mm，目标重叠 {run['overlap_target']:.2%}。",
+                  "像素轴向右、向下。下列矩阵左乘同一特征的像素位移列向量得到平台位移，反向推算取景移动须取负。",
+                  str(profile["pixel_to_stage"]), "calibration.json 含原始准星记录和独立中心复核。"]
+    else:
+        lines.append("无标定快照，按手填步长采集，未估算图像重叠。")
+    (path / "SCAN.txt").write_text("\n".join(lines), encoding="utf-8-sig")
+
+    origin = run.get("xy_start_mm") or targets[0]
+    xs, ys = ([p[k] for p in [origin, *targets]] for k in ("x_mm", "y_mm"))
+    scale = min(900/max(1e-7, max(xs)-min(xs)), 570/max(1e-7, max(ys)-min(ys)))
+    cx, cy = (min(xs)+max(xs))/2, (min(ys)+max(ys))/2
+    def project(p):
+        return (500+(p["x_mm"]-cx)*scale, 330-(p["y_mm"]-cy)*scale)
+    points = [project(p) for p in targets]
+    route = " ".join(f"{x:.2f},{y:.2f}" for x, y in points)
+    x0, y0 = project(origin)
+    svg = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 680">',
+           '<rect width="100%" height="100%" fill="white"/>',
+           '<text x="15" y="25">Y+ ↑</text><text x="930" y="663">X+ →</text>',
+           f'<polyline points="{route}" stroke="#93a4af" fill="none"/>',
+           f'<line x1="{x0}" y1="{y0}" x2="{points[0][0]}" y2="{points[0][1]}" stroke="#d26920" stroke-width="2"/>']
+    copied = {p["acquisition_order"] for p in records}
+    for i, (x, y) in enumerate(points):
+        color = "#188056" if i in copied else "#adb6c0"
+        svg.append(f'<circle cx="{x}" cy="{y}" r="4" fill="{color}"><title>{i+1}</title></circle>')
+        if len(points) <= 64 or i in (0, len(points)-1):
+            svg.append(f'<text x="{x}" y="{y-8}" text-anchor="middle">{i+1}</text>')
+    (path / "route.svg").write_text("\n".join(svg + ["</svg>"]), encoding="utf-8")
+
+
 def export_run(run_dir, run, records, output_dir, interval=None, cancelled=None, progress=None):
     """复制冻结的点集合；失败保留结果目录和明细，绝不覆盖或移动原图。"""
     run, records = copy.deepcopy(run), copy.deepcopy(records)
@@ -351,6 +442,7 @@ def export_run(run_dir, run, records, output_dir, interval=None, cancelled=None,
         report["error"] = str(error)
     finally:
         # 即使最后一次同步失败，也按完整 JSONL 行恢复事实，不能继续追加。
+        committed = []
         try:
             _, committed, index_issues = read_run(path, verify_images=False)
             report["copied_sample_ids"] = [r["sample_id"] for r in committed]
@@ -391,6 +483,8 @@ def export_run(run_dir, run, records, output_dir, interval=None, cancelled=None,
                 writer = csv.DictWriter(stream, fieldnames=fields)
                 writer.writeheader()
                 writer.writerows(rows)
+            if run.get("scan_kind") == "xy":
+                export_xy_notes(path, run, committed)
             exported.update(status="completed" if report["status"] == "completed" else "interrupted",
                             committed_count=len(report["copied_sample_ids"]))
             write_json(path / "run.json", exported)

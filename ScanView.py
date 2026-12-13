@@ -9,7 +9,7 @@ from pathlib import Path
 
 import cv2 as cv
 from PyQt5.QtCore import QBuffer, QIODevice, QPointF, QRect, QRectF, QSignalBlocker, QSize, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PyQt5.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PyQt5.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QListView,
     QListWidget, QListWidgetItem, QMenu, QPushButton, QScrollArea, QSizePolicy,
     QSplitter, QToolButton, QVBoxLayout, QWidget)
@@ -293,6 +293,7 @@ class XYRouteView(FocusCurve):
     def __init__(self):
         super().__init__()
         self.targets = []
+        self.preview = None
         self.failed_point = None
         self.setFixedHeight(174)
 
@@ -304,6 +305,23 @@ class XYRouteView(FocusCurve):
             return []
         area = self.plot_area()
         xs, ys = [p["x_mm"] for p in self.targets], [p["y_mm"] for p in self.targets]
+        if self.preview:
+            origin = self.preview.get("xy_start_mm") or self.targets[0]
+            offsets = (self.preview.get("field_geometry") or {}).get("footprint_mm", [(0, 0)])
+            us, vs = zip(*offsets)
+            left = min(min(xs)+min(us), min(xs), origin["x_mm"])
+            right = max(max(xs)+max(us), max(xs), origin["x_mm"])
+            bottom = min(min(ys)+min(vs), min(ys), origin["y_mm"])
+            top = max(max(ys)+max(vs), max(ys), origin["y_mm"])
+            scale = min(area.width()/max(1e-8, right-left), area.height()/max(1e-8, top-bottom))
+            def project(x, y):
+                return area.center() + QPointF((x-(left+right)/2)*scale, ((top+bottom)/2-y)*scale)
+            self.preview_origin = project(origin["x_mm"], origin["y_mm"])
+            self.preview_corners = [project(p["xy_mm"]["x_mm"], p["xy_mm"]["y_mm"])
+                                    for p in self.preview.get("xy_corners") or []]
+            self.footprint = QPolygonF([QPointF(u*scale, -v*scale) for u, v in offsets])
+            self.bounds_rect = QRectF(project(min(xs), max(ys)), project(max(xs), min(ys)))
+            return [project(x, y) for x, y in zip(xs, ys)]
         left, bottom = min(xs), min(ys)
         dx, dy = max(xs) - left, max(ys) - bottom
         return [QPointF(area.left() + (0.5 if dx == 0 else (x - left) / dx) * area.width(),
@@ -322,6 +340,23 @@ class XYRouteView(FocusCurve):
         painter.drawText(QRectF(7, 3, max(1, self.width() - 14), 53), Qt.TextWordWrap, self.caption)
         points = self.route_positions()
         saved = {r["acquisition_order"]: r for r in self.records}
+        if points and self.preview:
+            if self.preview.get("field_geometry"):
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(37, 133, 90, 22))
+                for point in points:
+                    painter.drawPolygon(self.footprint.translated(point))
+                painter.setPen(QPen(QColor("#236ca4"), 1))
+                painter.drawPolygon(self.footprint.translated(points[0]))
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor("#147d82"), 1, Qt.DashLine))
+            painter.drawRect(self.bounds_rect)
+            for corner in self.preview_corners:
+                painter.drawEllipse(corner, 7, 7)
+            if self.preview.get("xy_start_mm"):
+                painter.setPen(QPen(QColor("#d26920"), 2))
+                painter.drawLine(self.preview_origin, points[0])
+                painter.drawRect(QRectF(self.preview_origin-QPointF(5,5), self.preview_origin+QPointF(5,5)))
         painter.setPen(QPen(QColor("#a8b5c1"), 1))
         if points:
             path = QPainterPath(points[0])
@@ -338,13 +373,15 @@ class XYRouteView(FocusCurve):
             painter.setPen(QPen(QColor(color), 1))
             painter.setBrush(QColor(color))
             painter.drawEllipse(point, 4, 4)
-            if len(points) <= 64:
+            if len(points) <= 64 and (not self.preview or len(points) <= 16):
+                if self.preview:
+                    painter.setPen(QColor("#234354"))
                 painter.drawText(QRectF(point.x() - 18, point.y() - 20, 36, 18), Qt.AlignCenter, str(order + 1))
         area = self.plot_area()
         painter.setPen(QColor("#46515f"))
         painter.drawText(QRectF(2, 62, 45, 30), Qt.AlignCenter, "Y+ ↑")
         painter.drawText(QRectF(area.left(), area.bottom() + 7, area.width(), 22), Qt.AlignCenter,
-                         "X+ → · 编号为拍摄顺序 · 绿色已提交")
+                         "X+ → · 淡绿为有效画幅估算 · 虚线为台轴矩形" if self.preview else "X+ → · 编号为拍摄顺序 · 绿色已提交")
         if not points:
             painter.drawText(area, Qt.AlignCenter, "尚无路线")
 

@@ -4,6 +4,7 @@
 # 新增需要版本管理的文件时，在这里补充 !/文件路径。
 !/.gitignore
 !/Camera.py
+!/Calibration.py
 !/Control.py
 !/ASI.py
 !/G474.py

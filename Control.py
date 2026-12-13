@@ -1,6 +1,6 @@
 # Control.py
-# 统一管理 G474/直连 ASI 的 X/Y 和 Arduino 的 Z，负责手动移动与长按移动。
-# XY 仍然使用 mm，Z 仍然使用步数；两套串口协议分别处理
+# 一个工作线程管理 XYZ；G474 共用一条串口，兼容直连 ASI 与旧 UNO。
+# XY 使用 mm，Z 使用整数脉冲，不做两轴/三轴同步插补。
 
 import math
 import queue
@@ -24,6 +24,8 @@ Z_LEAD_MM = 4.0         # 1204、1:1 传动下的理论换算，不是位移标�
 JOG_MAX_XY_MM = 5.0     # XY 长按一次只发一条 R，各参与轴最多走 5 mm
 JOG_MAX_Z_STEPS = 2000
 JOG_HEARTBEAT_TIMEOUT = 0.4  # GUI 卡住时，XY 发 HALT，Z 不再发送下一段
+XY_READBACK_ATTEMPTS = 3     # 包含首次查询，只用于手动运动结束后的明确忙回复。
+XY_READBACK_INTERVAL_S = 0.020
 
 Z_REFERENCE_FIELDS = ("connection_id", "z_reference_id", "view_context_id",
                       "pulses_per_rev", "lead_mm", "gear_ratio", "full_steps_per_rev")
@@ -63,11 +65,16 @@ class ControlThread(QThread):
     position_ready = pyqtSignal(object)
     result_ready = pyqtSignal(object)
 
-    def __init__(self, xy_port="", z_port="", xy_backend="asi"):
+    def __init__(self, xy_port="", z_port="", xy_backend="asi", z_backend="uno"):
         super().__init__()
         if xy_backend not in ("asi", "g474"):
             raise ValueError("未知的 XY 连接方式")
+        if z_backend not in ("none", "uno", "g474") or (z_backend == "g474" and xy_backend != "g474"):
+            raise ValueError("G474 Z 必须与 G474 XY 共用连接")
+        if z_backend == "g474" and z_port.strip() and z_port.strip().upper() != xy_port.strip().upper():
+            raise ValueError("G474 Z 不另选串口，请使用同一个 G474 端口")
         self.xy_backend = xy_backend
+        self.z_backend = z_backend
         self.xy_driver = {"asi": ASI, "g474": G474}[xy_backend]
         self.xy_session = None
         self.xy_sequence = 0
@@ -82,14 +89,28 @@ class ControlThread(QThread):
         self.xy_read_time = None
         self.xy_motion_result = {}
         self.xy_connection_id = uuid.uuid4().hex
+        self.xy_coordinate_id = uuid.uuid4().hex  # 同一坐标系可跨视野，失联后不能恢复旧取点。
         self.xy_port = xy_port.strip().upper()
-        self.z_port = z_port.strip().upper()
+        self.z_port = self.xy_port if z_backend == "g474" else (z_port.strip().upper() if z_backend == "uno" else "")
         self.xy_ser = None
         self.z_ser = None
         self.xy_speed = {}
+        self.xy_profile = None
+        self.xy_profile_supported = None
+        self.xy_can_correct_low_speed = False
         self.xy_position = "未读取"
         self.z_steps = 0    # 本次连接后已收到 Finish 的指令累计，不是编码器位置
-        self.z_position_known = True
+        self.z_position_known = z_backend != "g474"
+        self.z_supported = False
+        self.z_probe_done = False
+        self.z_hardware_confirmed = False  # 仅指操作者明确确认，不是电气/机械反馈。
+        self.z_state = "UNKNOWN"
+        self.z_capabilities = {}
+        self.z_report = {}
+        self.z_motion_result = {}
+        self.z_keep_id = None
+        self.z_keep_sent = 0.0
+        self.g474_last_reply_id = None
         self.connection_id = uuid.uuid4().hex
         self.z_reference_id = None
         self.z_reference_confirmed = False
@@ -125,8 +146,13 @@ class ControlThread(QThread):
                         or any(v not in (-1, 0, 1) for v in value) or value == (0, 0)):
                     return False
             elif command == "speed":
+                limit = G474.XY_MAX_SPEED_MM_S if self.xy_backend == "g474" else 100
                 if (axis not in ("X", "Y") or type(value) not in (int, float)
-                        or not math.isfinite(value) or not 0.00001 <= value <= 100):
+                        or not math.isfinite(value) or not 0.00001 <= value <= limit):
+                    self.text_ready.emit(f"速度设置超出 0.00001–{limit:g} mm/s，未下发")
+                    return False
+            elif command == "xy_defaults":
+                if axis != "XY" or self.xy_backend != "g474":
                     return False
             elif command in ("move", "jog"):
                 if axis not in ("X", "Y", "Z") or not math.isfinite(value):
@@ -160,9 +186,20 @@ class ControlThread(QThread):
             if command not in ("position", "snapshot", "invalidate", "xy_check") and (port is None or not port.is_open):
                 self.text_ready.emit("对应设备未连接，请在启动时选择正确串口")
                 return False
-            if (self.xy_driver.MOTION_REQUIRES_READY and axis in ("X", "Y", "XY")
-                    and command in ("move", "jog", "speed", "xy_to") and not self.xy_ready):
-                self.text_ready.emit("XY 尚未核对或结果未知，请先停止并重新核对连接")
+            if self.xy_backend == "g474":
+                if command in ("speed", "xy_defaults") and not self.xy_can_configure():
+                    self.text_ready.emit("XY 参数设置不可用，请核对连接和固件状态")
+                    return False
+                if command in ("move", "jog", "xy_to") and axis in ("X", "Y", "XY"):
+                    axes = ("".join(a for a, d in zip("XY", value) if d)
+                            if command == "jog" and axis == "XY" else axis)
+                    problem = self.xy_move_problem(axes)
+                    if problem:
+                        self.text_ready.emit(problem)
+                        return False
+            if (self.z_backend == "g474" and axis == "Z" and command in ("move", "jog", "z_to")
+                    and not self.position_snapshot()["z_motion_ready"]):
+                self.text_ready.emit("请先核对 G474/ASI，并明确确认 Z 接线和建立零参考")
                 return False
             if self.control_owner == "manual":
                 self.cancel_motion.clear()
@@ -198,6 +235,8 @@ class ControlThread(QThread):
 
     def request_xy_move(self, x_mm, y_mm, request_id, owner, reference=None):
         return self.send_command("xy_to", "XY", {"x_mm": x_mm, "y_mm": y_mm,
+            "expected_start": reference.get("xy_position_mm") if reference else None,
+            "xy_coordinate_id": reference.get("xy_coordinate_id") if reference else None,
             "xy_connection_id": reference.get("xy_connection_id") if reference else None}, owner, request_id)
 
     def request_position(self, request_id):
@@ -217,10 +256,11 @@ class ControlThread(QThread):
                 "pulses_per_rev": Z_PULSES_PER_REV, "lead_mm": Z_LEAD_MM,
                 "full_steps_per_rev": 200, "gear_ratio": 1,
                 "scale_calibrated": False,
-                "position_source": "acknowledged_command_steps",
+                "position_source": "g474_complete_pulse_count" if self.z_backend == "g474" else "acknowledged_command_steps",
                 "view_context_id": self.view_context_id,
                 "state_monotonic_ns": time.monotonic_ns(),
                 "xy_backend": self.xy_backend, "xy_connection_id": self.xy_connection_id,
+                "xy_coordinate_id": self.xy_coordinate_id,
                 "xy_session": self.xy_session, "xy_ready": self.xy_ready,
                 "xy_motion_locked": self.xy_motion_locked,
                 "xy_can_query": bool(self.xy_ser is not None and self.xy_ser.is_open and self.xy_protocol_ready),
@@ -228,9 +268,25 @@ class ControlThread(QThread):
                 "xy_read_time": self.xy_read_time,
                 "xy_source": self.xy_driver.POSITION_SOURCE,
                 "xy_speed_mm_s": dict(self.xy_speed),
+                "xy_profile": dict(self.xy_profile) if self.xy_profile is not None else None,
+                "xy_profile_supported": self.xy_profile_supported,
+                "xy_can_configure": self.xy_can_configure(),
+                "z_backend": self.z_backend, "z_supported": self.z_supported,
+                "z_operator_confirmed": self.z_hardware_confirmed,
+                "z_controller_state": self.z_state,
+                "z_controller_report": dict(self.z_report),
+                "z_motion_ready": (self.z_ser is not None if self.z_backend != "g474" else
+                    bool(self.z_ser is not None and self.z_supported and self.z_keep_id
+                         and self.z_reference_confirmed and self.z_position_known and self.xy_ready
+                         and not self.xy_motion_locked and self.z_state == "IDLE")),
+                "z_can_reference": (self.z_position_known if self.z_backend != "g474" else
+                    bool(self.z_ser is not None and self.z_supported and self.xy_ready
+                         and not self.xy_motion_locked and self.z_state == "IDLE")),
             }
 
     def invalidate_z_reference(self, reason):
+        self.z_keep_id = None
+        self.z_hardware_confirmed = False
         self.z_reference_id = None
         self.z_reference_confirmed = False
         self.z_marks.clear()
@@ -274,12 +330,37 @@ class ControlThread(QThread):
         return ASI.send(self, command)
 
     def invalidate_xy(self, reason):
+        self.xy_coordinate_id = uuid.uuid4().hex
         self.xy_ready = self.xy_checked = False
+        self.xy_can_correct_low_speed = False
         self.xy_position_mm = None
         self.xy_read_time = None
         self.xy_position = "位置未确认"
         self.view_context_id = uuid.uuid4().hex
         self.text_ready.emit("XY 未就绪：" + reason)
+
+    def xy_can_configure(self):
+        return bool(self.xy_ser is not None and self.xy_ser.is_open and self.xy_protocol_ready
+                    and (self.xy_checked or self.xy_can_correct_low_speed)
+                    and not self.xy_motion_locked and not self.xy_tx_uncertain
+                    and self.xy_profile_supported is not False)
+
+    def update_xy_ready(self):
+        self.xy_ready = (self.xy_checked and not self.xy_motion_locked and self.xy_position_mm is not None
+                         and (self.xy_backend != "g474" or not G474.profile_problem(self)))
+
+    def xy_move_problem(self, axes):
+        if self.xy_motion_locked:
+            return "XY 固件运动已锁定，可查询和停止"
+        problem = G474.profile_problem(self)
+        if problem:
+            return problem
+        if not self.xy_ready or self.xy_tx_uncertain:
+            return "XY 尚未核对或结果未知，请先停止并重新核对连接"
+        disabled = [axis for axis in axes if not self.xy_profile[f"RS_{axis}"] & 0x02]
+        if disabled:
+            return "ASI " + "、".join(disabled) + " 轴未使能（AXIS_DISABLED）"
+        return ""
 
     def read_g474(self, timeout):
         return G474.read_reply(self, timeout)
@@ -297,12 +378,46 @@ class ControlThread(QThread):
         return G474.check(self)
 
     def read_xy_position(self, after_stop=False):
+        connection = (self.xy_session, self.xy_connection_id)
         positions = self.xy_driver.read_position(self, after_stop)
+        if connection != (self.xy_session, self.xy_connection_id):
+            raise RuntimeError("读取 XY 坐标期间会话或连接改变")
+        self.remember_xy_position(positions)
+        self.update_xy_ready()
+        return positions
+
+    def read_manual_xy_position(self, *, until_release=False):
+        """手动运动终态后的只读复核。自然结束期间若松键，交回驱动处理本次停止。"""
+        proof = self.xy_motion_result
+        connection = (proof.get("motion_session"), proof.get("motion_connection_id"))
+        for attempt in range(1, XY_READBACK_ATTEMPTS + 1):
+            if connection != (self.xy_session, self.xy_connection_id):
+                raise RuntimeError("运动后 XY 会话或连接改变，无法确认坐标")
+            if until_release and self.cancel_motion.is_set():
+                return None
+            if not self.running:
+                raise InterruptedError("控制器正在关闭，已结束 XY 坐标回读")
+            try:
+                return self.read_xy_position(after_stop=True)
+            except (ASI.PositionBusyError, G474.FirmwareError) as error:
+                if isinstance(error, G474.FirmwareError) and error.code != "BUSY":
+                    raise
+                self.xy_position_mm = self.xy_read_time = None
+                self.xy_ready = False
+                self.xy_position = "等待 ASI 空闲后回读"
+                if until_release and self.cancel_motion.is_set():
+                    return None
+                if attempt == XY_READBACK_ATTEMPTS or not self.running:
+                    raise
+                if until_release:
+                    self.cancel_motion.wait(XY_READBACK_INTERVAL_S)
+                else:
+                    time.sleep(XY_READBACK_INTERVAL_S)
+
+    def remember_xy_position(self, positions):
         self.xy_position_mm = positions
         self.xy_read_time = time.monotonic_ns()
         self.xy_position = f"X {positions['x_mm']:.4f} mm，Y {positions['y_mm']:.4f} mm"
-        self.xy_ready = self.xy_checked and not self.xy_motion_locked
-        return positions
 
     def g474_move(self, verb, fields, timeout):
         return G474.move(self, verb, fields, timeout)
@@ -313,9 +428,13 @@ class ControlThread(QThread):
             raise ValueError("XY 连接已改变，请重新预览路线")
         if not self.xy_ready:
             raise ValueError("XY 尚未核对位置")
-        current = self.read_xy_position()
+        current = self.read_xy_position(after_stop=self.xy_backend == "g474")
         if self.should_stop():
             return False  # 出发位置回读期间按 Esc，尚未发送 M/MOVE_ABS。
+        if (target.get("xy_coordinate_id") not in (None, self.xy_coordinate_id)
+                or (target.get("expected_start") is not None and current != target["expected_start"])):
+            self.invalidate_xy("出发坐标与已核对的位置不符")
+            raise ValueError("XY 起点改变，未发送运动，请重新核对坐标和路径")
         distances = [(axis, target[axis.lower() + "_mm"] - current[axis.lower() + "_mm"]) for axis in ("X", "Y")]
         if any(abs(distance) > MAX_XY_MOVE_MM + 1e-9 for _, distance in distances):
             raise ValueError("XY 每轴单段不能超过 10 mm")
@@ -323,7 +442,7 @@ class ControlThread(QThread):
         return self.xy_driver.move_absolute(self, target, timeout)
 
     def open_serials(self):
-        if self.xy_port and self.xy_port == self.z_port:
+        if self.xy_port and self.xy_port == self.z_port and self.z_backend != "g474":
             self.text_ready.emit("XY 和 Z 不能选择同一串口，本次不连接运动设备")
             return
         if self.xy_port and self.running:
@@ -343,7 +462,16 @@ class ControlThread(QThread):
                     self.xy_ser = None
                 self.text_ready.emit(f"XY 连接失败：{e}")
 
-        if self.z_port and self.running:
+        if self.z_backend == "g474":
+            # XY 核对失败也保留本地 Z 只读诊断；不能据此开放 Z 运动。
+            if self.xy_ser is not None and self.xy_protocol_ready and not self.z_probe_done:
+                try:
+                    G474.check_z(self)
+                except Exception as error:
+                    G474.lose_z_reference(self, str(error))
+                    self.text_ready.emit("G474 Z 核对失败：" + str(error))
+            return
+        if self.z_backend == "uno" and self.z_port and self.running:
             try:
                 self.z_ser = serial.Serial(self.z_port, BAUDRATE, timeout=0.05, write_timeout=0.5)
                 reply = self.read_reply(self.z_ser, timeout=4.0)
@@ -368,17 +496,36 @@ class ControlThread(QThread):
             self.read_xy_position()
         xy = "XY：未连接"
         if self.xy_ser is not None:
-            xy = (f"XY [{self.xy_backend} · {self.xy_port}]：{self.xy_position} | 设定速度 "
-                  f"X {self.xy_speed.get('X', 0):.3f} / Y {self.xy_speed.get('Y', 0):.3f} mm/s")
+            digits = 6 if self.xy_profile is not None else 5
+            speed = " / ".join(f"{axis} {self.xy_speed[axis]:.{digits}f}" if axis in self.xy_speed else f"{axis} 未知"
+                               for axis in ("X", "Y"))
+            xy = f"XY [{self.xy_backend} · {self.xy_port}]：{self.xy_position} | S 实读 {speed} mm/s"
+            if self.xy_backend == "g474":
+                if self.xy_profile is None:
+                    xy += "\nAC / RS：未确认"
+                else:
+                    state = self.xy_profile
+                    enabled = " / ".join(f"{axis} {'使能' if state[f'RS_{axis}'] & 0x02 else '失能'} (RS={state[f'RS_{axis}']})"
+                                         for axis in ("X", "Y"))
+                    xy += f"\nAC 实读 X {state['AC_X_MS']} / Y {state['AC_Y_MS']} ms | {enabled}"
+                problem = G474.profile_problem(self)
+                if problem:
+                    xy += f" | {problem}"
             if self.xy_motion_locked:
                 xy += " | 只读：固件锁运动（MOTION=LOCKED），可查询和停止"
         z = "Z：未连接"
-        if self.z_ser is not None:
+        if self.z_backend == "g474":
+            total = f"{self.z_steps:+d}" if self.z_position_known else "未知"
+            confirmed = "操作者参考已确认" if self.z_reference_confirmed else "接线/零参考待人工确认"
+            capability = "固件功能可用" if self.z_supported else "未检测到可用的 Z 扩展"
+            z = f"Z [G474 · 共用 {self.xy_port}]：{capability} | {confirmed} | 完整脉冲累计 {total}（非实测位置）"
+        elif self.z_ser is not None:
             z = f"Z [{self.z_port}]：本次指令累计 {self.z_steps:+d} 步（非实测位置）| 脉冲期间约 1000 步/s"
         elif not self.z_position_known:
             z = "Z：连接已关闭，最后一段是否完成未知，请检查设备"
         self.info_ready.emit(xy + "\n" + z)
-        self.connection_ready.emit(self.xy_ser is not None and self.xy_ready, self.z_ser is not None)
+        self.connection_ready.emit(self.xy_ser is not None and self.xy_ready,
+                                   self.z_ser is not None and self.z_ser.is_open)
         self.position_ready.emit(self.position_snapshot())
 
     def halt_xy(self):
@@ -406,6 +553,8 @@ class ControlThread(QThread):
         """Arduino Z：分短段发送，严格等 Finish，避免松开后还执行一大串步数。"""
         if direction not in (-1, 1) or type(steps) is not int or not 0 < steps <= MAX_Z_MOVE_STEPS:
             raise ValueError("Z 方向或脉冲数无效")
+        if self.z_backend == "g474":
+            return G474.move_z(self, direction * steps)
         remaining = steps
         deadline = time.monotonic() + 2 + steps / 1000 + math.ceil(steps / Z_CHUNK_STEPS)
         while remaining > 0:
@@ -450,18 +599,21 @@ class ControlThread(QThread):
 
             while self.running:
                 try:
-                    command, axis, value = self.commands.get(timeout=0.05)
+                    command, axis, value = self.commands.get(timeout=0.02 if self.z_backend == "g474" else 0.05)
                 except queue.Empty:
                     if self.xy_ser is not None:
                         try:
                             self.poll_xy_events()
                         except Exception as error:
                             self.invalidate_xy(str(error))
+                            G474.lose_z_reference(self, str(error))
                             if isinstance(error, serial.SerialException):
+                                if self.z_ser is self.xy_ser:
+                                    self.z_ser = None
                                 self.xy_ser.close()
                                 self.xy_ser = None
                             self.show_control_info()
-                    if self.z_ser is not None:
+                    if self.z_ser is not None and self.z_backend == "uno":
                         try:
                             self.check_z_input()
                         except Exception as error:
@@ -472,40 +624,68 @@ class ControlThread(QThread):
                             self.show_control_info()
                     continue
                 context = dict(self.request_context)
-                self.xy_motion_result = {}
+                self.xy_motion_result = {"motion_connection_id": self.xy_connection_id,
+                    "motion_session": self.xy_session, "motion_was_ready": self.xy_ready,
+                    "motion_write_started": False}
+                self.z_motion_result = {}
                 result = {**context, "command": command, "axis": axis,
                           "target_steps": value if command == "z_to" else None,
                           "status": "cancelled", "error": None}
                 try:
                     if self.should_stop() and command not in ("xy_stop", "xy_check", "snapshot", "position"):
+                        if command in ("move", "jog", "xy_to"):
+                            self.text_ready.emit("已取消，本次未发送运动")
                         continue
                     if command == "position":
                         axis = "X"
-                        self.show_control_info(read_position=True)
+                        previous = self.xy_position_mm
+                        if self.xy_backend == "g474":
+                            G474.refresh_position(self)
+                        else:
+                            self.show_control_info(read_position=True)
+                        if previous is not None and previous != self.xy_position_mm:
+                            # 没有派发运动，坐标却自行变化，可能在上位机以外移轴或改了零点。
+                            self.xy_coordinate_id = uuid.uuid4().hex
+                            self.view_context_id = uuid.uuid4().hex
+                            self.text_ready.emit("检测到外部 XY 变化，请重新取点并确认视野")
+                        if self.xy_backend == "g474":
+                            result["position_request_id"] = self.g474_last_reply_id
                     elif command == "snapshot":
                         axis = "XY"  # 以下若失败，撤销 XY 就绪，不影响 UNO 参考。
                         self.poll_xy_events()
+                        if self.z_backend == "g474" and self.z_supported:
+                            G474.read_z(self)
                     elif command == "xy_check":
                         if self.xy_ser is None or not self.xy_ser.is_open:
-                            if not self.xy_port or self.xy_port == self.z_port:
+                            if not self.xy_port or (self.xy_port == self.z_port and self.z_backend != "g474"):
                                 raise ValueError("请先选择独立的 XY 串口")
                             self.xy_ser = serial.Serial(self.xy_port, BAUDRATE, timeout=0.05, write_timeout=0.5)
                         self.xy_driver.reconnect(self)
                     elif command == "xy_stop":
                         self.halt_xy()
+                        if self.xy_backend == "g474":
+                            self.text_ready.emit("已收到本次全局停止的空闲确认")
+                    elif command == "xy_defaults":
+                        state = G474.apply_defaults(self)
+                        self.text_ready.emit(f"默认参数已应用并回读确认 · S 实读 X {state['VX_MM_S']:.6f} / "
+                                             f"Y {state['VY_MM_S']:.6f} mm/s，AC 各 100 ms")
                     elif command == "invalidate":
                         self.invalidate_z_reference(str(value))
                         self.z_position_known = False
                     elif command == "reference":
-                        if not self.z_position_known:
+                        if self.z_backend == "g474":
+                            G474.reference_z(self)
+                            self.text_ready.emit("已按人工确认建立 G474 零参考，未发送运动；请重新记录 A/B")
+                        elif not self.z_position_known:
                             raise ValueError("Z 累计已不可信，请检查设备并重新连接")
-                        if value:  # 显式“当前位置设为零”，只修改软件参考
+                        elif value:  # 显式“当前位置设为零”，只修改软件参考
                             self.z_steps = 0
-                        self.z_reference_id = uuid.uuid4().hex
-                        self.z_reference_confirmed = True
-                        self.z_marks.clear()
-                        self.allowed_z_range = None
-                        self.text_ready.emit("已建立新的 Z 软件参考，未发送运动；请重新记录 A/B")
+                        if self.z_backend != "g474":
+                            self.z_reference_id = uuid.uuid4().hex
+                            self.z_reference_confirmed = True
+                            self.z_marks.clear()
+                            self.allowed_z_range = None
+                            self.text_ready.emit("已建立新的 Z 软件参考，未发送运动；请重新记录 A/B")
                     elif command == "mark":
                         if not self.z_position_known or not self.z_reference_confirmed:
                             raise ValueError("请先确认当前 Z 软件参考")
@@ -521,23 +701,25 @@ class ControlThread(QThread):
                         result["status"] = "completed" if completed else "cancelled"
                         self.text_ready.emit("Z 目标指令已完成" if completed else "Z 定位已取消")
                     elif command == "xy_to":
+                        result["target_xy_mm"] = {key: value[key] for key in ("x_mm", "y_mm")}
                         completed = self.move_xy_to(value)
                         result["status"] = "completed" if completed else "cancelled"
-                        result["target_xy_mm"] = {key: value[key] for key in ("x_mm", "y_mm")}
                     elif command == "speed":
                         speed = self.xy_driver.set_speed(self, axis, value)
                         if not math.isfinite(speed) or speed <= 0:
-                            raise RuntimeError(f"无法确认 {axis} 速度：{reply}")
+                            raise RuntimeError(f"无法确认 {axis} 速度")
                         self.xy_speed[axis] = speed
                         self.speed_ready.emit(axis, speed)
-                        self.text_ready.emit(f"{axis} 速度已设为 {speed:.5f} mm/s")
+                        digits = 6 if self.xy_backend == "g474" else 5
+                        self.text_ready.emit(f"{axis} 速度已设为 {speed:.{digits}f} mm/s")
                     elif command == "move":
                         self.text_ready.emit(f"{axis} 开始移动：{value:+g} {'步' if axis == 'Z' else 'mm'}")
                         if axis == "Z":
                             completed = self.move_motor(1 if value > 0 else -1, abs(int(value)))
                         else:
                             completed = self.move_xy(axis, value)
-                        self.text_ready.emit(f"{axis} 移动完成" if completed else f"{axis} 运动已停止")
+                        if axis == "Z":
+                            self.text_ready.emit(f"{axis} 移动完成" if completed else f"{axis} 运动已停止")
                         result["status"] = "completed" if completed else "cancelled"
                     elif command == "jog":
                         self.jogging = True
@@ -549,32 +731,65 @@ class ControlThread(QThread):
                             # 保留有限终点，串口断开后也不会留下无限速度运动。
                             distance = (tuple(v * JOG_MAX_XY_MM for v in value) if axis == "XY"
                                         else value * JOG_MAX_XY_MM)
-                            if self.move_xy(axis, distance):
-                                message = "达到单次长按距离/步数上限，请松开后重新按"
+                            completed = self.move_xy(axis, distance)
                         else:
                             total = 0
                             while not self.should_stop():
                                 if total >= JOG_MAX_Z_STEPS:
                                     message = "达到单次长按距离/步数上限，请松开后重新按"
                                     break
-                                if not self.move_motor(value, min(Z_CHUNK_STEPS, JOG_MAX_Z_STEPS - total)):
+                                chunk = JOG_MAX_Z_STEPS if self.z_backend == "g474" else Z_CHUNK_STEPS
+                                count = min(chunk, JOG_MAX_Z_STEPS - total)
+                                if not self.move_motor(value, count):
                                     break
-                                total += Z_CHUNK_STEPS
-                        self.text_ready.emit(message)
-                        result["status"] = ("cancelled" if self.should_stop()
-                            or self.xy_motion_result.get("wire_status") == "CANCELLED" else "completed")
+                                total += count
+                            self.text_ready.emit(message)
+                            completed = not self.should_stop() and self.xy_motion_result.get("wire_status") != "CANCELLED"
+                        result["status"] = "completed" if completed else "cancelled"
                     if command not in ("move", "jog", "z_to", "xy_to"):
                         result["status"] = "completed"
                     if axis in ("X", "Y", "XY") and command in ("move", "jog"):
                         self.xy_driver.finish_manual(self, context, result)
+                        if result["status"] == "completed":
+                            self.text_ready.emit(f"{axis} 移动完成并已回读" if command == "move"
+                                                 else "已到达本次长按的距离上限，请松开后重新按")
+                        elif self.xy_motion_result.get("REASON") == "JOG_LIMIT":
+                            self.text_ready.emit("达到长按时间上限，控制器已停止")
+                        elif self.xy_motion_result.get("REASON") == "KEEP_TIMEOUT":
+                            self.text_ready.emit("长按续报中断，控制器已停止，请重新核对")
+                        elif self.xy_motion_result.get("cancelled_before_motion_write"):
+                            self.text_ready.emit("已取消，本次未发送运动")
+                        else:
+                            self.text_ready.emit(f"{axis} 运动已取消")
                 except Exception as e:
                     # 超时后不重试运动：无法判断前一条是否已经执行，必须重新连接。
-                    if not isinstance(e, ValueError) and axis in ("X", "Y", "XY"):
+                    config_error = (self.xy_backend == "g474" and command in ("speed", "xy_defaults", "position")
+                                    and self.xy_protocol_ready and not self.xy_tx_uncertain
+                                    and not isinstance(e, serial.SerialException)
+                                    and getattr(e, "code", None) != "STOP_UNCONFIRMED"
+                                    and (not self.cancel_motion.is_set() or self.xy_motion_result.get("stop_confirmed")))
+                    if config_error:
+                        self.xy_ready = False
+                        if command in ("speed", "xy_defaults"):
+                            self.xy_position_mm = self.xy_read_time = None
+                            self.xy_position = "请刷新位置"
+                    known_error = (self.xy_motion_result.get("xy_failure_confirmed")
+                                   and isinstance(e, G474.FirmwareError))
+                    if not isinstance(e, ValueError) and axis in ("X", "Y", "XY") and not (config_error or known_error):
                         self.invalidate_xy(str(e))
+                        G474.lose_z_reference(self, str(e))
                         if self.xy_ser is not None and self.xy_driver.close_on_error(self, e):
+                            if self.z_ser is self.xy_ser:
+                                self.z_ser = None
                             self.xy_ser.close()
                             self.xy_ser = None
-                    if axis == "Z" and self.z_ser is not None and (not isinstance(e, ValueError) or not self.z_position_known):
+                    if axis == "Z" and self.z_backend == "g474" and not isinstance(e, ValueError):
+                        G474.lose_z_reference(self, str(e))
+                        self.invalidate_xy("共用控制器的 Z 请求失败，须显式重新核对")
+                        if self.xy_ser is not None and G474.close_on_error(self, e):
+                            self.xy_ser.close()
+                            self.xy_ser = self.z_ser = None
+                    elif axis == "Z" and self.z_backend == "uno" and self.z_ser is not None and (not isinstance(e, ValueError) or not self.z_position_known):
                         self.z_ser.close()
                         self.z_ser = None
                         self.z_position_known = False
@@ -589,13 +804,15 @@ class ControlThread(QThread):
                     result["position"] = self.position_snapshot()
                     if axis in ("X", "Y", "XY"):
                         result.update(self.xy_motion_result)
-                        result["xy_readback_mm"] = result["position"]["xy_position_mm"]
+                        result.setdefault("xy_readback_mm", result["position"]["xy_position_mm"])
+                    elif axis == "Z":
+                        result.update(self.z_motion_result)
                     result["finished_monotonic_ns"] = time.monotonic_ns()
                     self.result_ready.emit(result)
                     self.busy_changed.emit(False)
         finally:
             self.running = False
-            for port in (self.xy_ser, self.z_ser):
+            for port in {id(p): p for p in (self.xy_ser, self.z_ser) if p is not None}.values():
                 if port is not None:
                     port.close()
             self.xy_ser = None
