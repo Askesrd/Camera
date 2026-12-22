@@ -1,0 +1,28 @@
+# 仅跟踪工程输入。build、.mxproject、.settings、.vscode 和调试输出留在本机。
+*
+!/.gitignore
+!/STM32.ioc
+!/startup_stm32g474xx.s
+!/STM32G474xx_FLASH.ld
+!/CMakeLists.txt
+!/CMakePresets.json
+!/cmake/
+!/cmake/*.cmake
+!/cmake/stm32cubemx/
+!/cmake/stm32cubemx/CMakeLists.txt
+
+!/Core/
+!/Core/Inc/
+!/Core/Inc/*.h
+!/Core/Src/
+!/Core/Src/*.c
+!/tests/
+!/tests/*.c
+!/tests/*.h
+
+# CubeMX 工程直接编译 HAL / CMSIS，许可证随源码保留。
+!/Drivers/
+!/Drivers/**/
+!/Drivers/**/*.h
+!/Drivers/**/*.c
+!/Drivers/**/LICENSE.txt

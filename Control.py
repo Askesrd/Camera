@@ -100,6 +100,7 @@ class ControlThread(QThread):
         self.xy_can_correct_low_speed = False
         self.xy_position = "未读取"
         self.z_steps = 0    # 本次连接后已收到 Finish 的指令累计，不是编码器位置
+        self.z_motion_index = 0  # 移走又移回同一读数，也需要重新确认焦面。
         self.z_position_known = z_backend != "g474"
         self.z_supported = False
         self.z_probe_done = False
@@ -249,7 +250,8 @@ class ControlThread(QThread):
                 "connection_id": self.connection_id,
                 "z_reference_id": self.z_reference_id,
                 "z_command_steps": self.z_steps,
-                "z_position_valid": self.z_position_known and self.z_ser is not None,
+                "z_motion_index": self.z_motion_index,
+                "z_position_valid": self.z_position_known and self.z_ser is not None and self.z_ser.is_open,
                 "z_reference_confirmed": self.z_reference_confirmed,
                 "motion_busy": self.busy, "control_owner": self.control_owner,
                 "marks": dict(self.z_marks), "allowed_z_range": self.allowed_z_range,
@@ -624,6 +626,7 @@ class ControlThread(QThread):
                             self.show_control_info()
                     continue
                 context = dict(self.request_context)
+                before_z = self.z_steps
                 self.xy_motion_result = {"motion_connection_id": self.xy_connection_id,
                     "motion_session": self.xy_session, "motion_was_ready": self.xy_ready,
                     "motion_write_started": False}
@@ -799,6 +802,8 @@ class ControlThread(QThread):
                 finally:
                     self.jogging = False
                     with self.command_lock:
+                        if axis == "Z" and self.z_steps != before_z:
+                            self.z_motion_index += 1
                         self.busy = False
                     self.show_control_info()
                     result["position"] = self.position_snapshot()

@@ -17,3 +17,6 @@
 !/testmain.py
 !/toupcam.dll
 !/toupcam.py
+
+# 固件工程按 STM32/.gitignore 单独筛选。
+!/STM32/

@@ -310,6 +310,11 @@ def export_xy_notes(path, run, records):
              f"评分 ROI（不裁切原图） {run.get('roi') or '全图'}。连续取帧时序未实测。",
              "samples.csv 含每张图的原始文件名、目标和双轴回读。xy_grid.json 的评分按空间行列排列，缺图留空。",
              "相邻格的步距来自双轴回读，重叠仅按几何估算，未对实拍图像配准。"]
+    source = run.get("focus_source") or {}
+    kind = {"current": "使用当前 Z", "input": "输入整数脉冲", "scan": "扫描选点"}.get(source.get("kind"), "旧记录")
+    if source.get("run_id"):
+        kind += f" · {source['run_id']} · sample_id {source.get('sample_id')}"
+    lines.insert(5, f"固定高度来源为{kind}。")
     for a in ("x", "y"):
         nominal = run.get(a+"_step_mm")
         steps = (run.get("planned_steps_mm") or {}).get(a, [])

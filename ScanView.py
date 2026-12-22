@@ -36,6 +36,17 @@ def roi_from_drag(start, end, view_size, image_size, display_size=None):
     return [x, y, right - x, bottom - y]
 
 
+def comparison_rect(width, height, roi):
+    """按原图坐标对照，未指定评分 ROI 时只放大中心三分之一。"""
+    if roi is None:
+        return QRect(width//3, height//3, max(1, width//3), max(1, height//3))
+    if not isinstance(roi, (tuple, list)) or len(roi) != 4 or any(type(v) is not int for v in roi):
+        return None
+    x, y, w, h = roi
+    if x >= 0 and y >= 0 and w > 0 and h > 0 and x+w <= width and y+h <= height:
+        return QRect(x, y, w, h)
+
+
 def run_group(run):
     if run.get("scan_kind") == "xy":
         return "xy:" + run["run_id"]
@@ -106,6 +117,12 @@ class ScanFilesThread(QThread):
                     frame = read_image(image_path(payload["run_dir"], payload["record"]["image_path"]),
                                        payload["run"].get("width"), payload["run"].get("height"))
                     height, width = frame.shape[:2]
+                    rect = comparison_rect(width, height, payload["run"].get("roi"))
+                    if rect is not None and payload["run"].get("scan_kind") != "xy":
+                        x, y, w, h = rect.getRect()
+                        scale = min(640/w, 480/h, 1)
+                        result["crop"] = cv.resize(frame[y:y+h, x:x+w],
+                            (max(1, round(w*scale)), max(1, round(h*scale))))
                     scale = min(1200 / width, 900 / height, 1)
                     result.update(frame=cv.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale)))),
                                   image_size=(width, height))
@@ -165,16 +182,17 @@ class FocusCurve(QWidget):
         self.active = True
         self.selected_id = self.interval = self.x_range = self.drag = None
         self.mode = "inspect"
-        self.setFixedHeight(174)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.overlays = []
+        self.setMinimumHeight(132)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.setToolTip("单击激活曲线，再点击真实点查看图像；滚轮缩放，中键拖动；点击不发运动")
 
     def plot_area(self):
-        return QRectF(65, 59, max(1, self.width() - 82), max(1, self.height() - 85))
+        return QRectF(67, 33, max(1, self.width() - 86), max(1, self.height() - 59))
 
     def limits(self):
         xs = [item["target_steps"] for item in self.records] or [0, 1]
-        ys = [item["focus_score"] for item in self.records] or [0, 1]
+        ys = [item["focus_score"] for curve in [self, *self.overlays] for item in curve.records] or [0, 1]
         low_x, high_x = self.x_range or (min(xs), max(xs))
         if high_x <= low_x:
             low_x, high_x = low_x - 0.5, low_x + 0.5
@@ -195,15 +213,25 @@ class FocusCurve(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#f5faff" if self.active else "#f5f5f5"))
-        painter.setPen(QPen(QColor("#236ca4" if self.active else "#c4cbd2"), 2 if self.active else 1))
-        painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
-        painter.setPen(QColor("#236ca4" if self.active else "#65717e"))
-        painter.drawText(QRectF(7, 3, max(1, self.width() - 14), 53), Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap, self.caption)
+        painter.fillRect(self.rect(), QColor("#ffffff" if self.active else "#f7f9fb"))
+        painter.setPen(QColor("#006f65" if self.active else "#556e83"))
+        title = self.caption.split("\n")[0]
+        if self.overlays:
+            title = f"当前实线 · {title}　 叠加虚线 · 另 {len(self.overlays)} 轮"
+        painter.drawText(QRectF(8, 1, self.width()-16, 26), Qt.AlignVCenter,
+                         self.fontMetrics().elidedText(title, Qt.ElideMiddle, self.width()-16))
         area = self.plot_area()
         low_x, high_x, low_y, high_y = self.limits()
-        painter.setPen(QPen(QColor("#8a939e"), 1))
-        painter.drawRect(area)
+        for i in range(5):
+            x = area.left()+i*area.width()/4
+            y = area.top()+i*area.height()/4
+            painter.setPen(QColor("#e0e8ed"))
+            painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+            painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
+            if 0 < i < 4 and area.height() > 85:
+                painter.setPen(QColor("#577084"))
+                painter.drawText(QRectF(1, y-10, 60, 20), Qt.AlignRight | Qt.AlignVCenter,
+                                 f"{high_y-i*(high_y-low_y)/4:.4g}")
         painter.save()
         painter.setClipRect(area)
         if self.active and self.interval is not None:
@@ -214,12 +242,27 @@ class FocusCurve(QWidget):
             painter.setPen(QPen(QColor("#bd7623"), 2))
             for x in (left, right):
                 painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
+        # 仅将同参考、同视野的其他轮次作为背景。选点、导出和回位仍指向活动轮。
+        for i, other in enumerate(self.overlays):
+            color = QColor(("#426fc0", "#9a62b5", "#af6828", "#557897")[i % 4])
+            painter.setPen(QPen(color, 1.5, Qt.DashLine))
+            path = QPainterPath()
+            for j, r in enumerate(other.records):
+                px = area.left() + (r["target_steps"] - low_x) * area.width() / (high_x-low_x)
+                py = area.bottom() - (r["focus_score"] - low_y) * area.height() / (high_y-low_y)
+                if j:
+                    path.lineTo(px, py)
+                else:
+                    path.moveTo(px, py)
+                if len(other.records) < 160:
+                    painter.drawRect(QRectF(px-2, py-2, 4, 4))
+            painter.drawPath(path)
         if self.records:
             points = self.point_positions()
             path = QPainterPath(points[0])
             for point in points[1:]:
                 path.lineTo(point)
-            color = QColor("#236ca4" if self.active else "#929da8")
+            color = QColor("#007c70" if self.active else "#5078b4")
             painter.setPen(QPen(color, 2))
             painter.drawPath(path)
             for record, point in zip(self.records, points):
@@ -231,8 +274,8 @@ class FocusCurve(QWidget):
             painter.drawText(area, Qt.AlignCenter, "等待已保存采样点")
         painter.restore()
         painter.setPen(QColor("#46515f"))
-        painter.drawText(QRectF(1, area.top(), 60, 20), Qt.AlignRight, f"{high_y:.4g}")
-        painter.drawText(QRectF(1, area.bottom() - 20, 60, 20), Qt.AlignRight, f"{low_y:.4g}")
+        for y, value in ((area.top(), high_y), (area.bottom(), low_y)):
+            painter.drawText(QRectF(1, y-10, 60, 20), Qt.AlignRight | Qt.AlignVCenter, f"{value:.4g}")
         painter.drawText(QRectF(area.left(), area.bottom() + 3, 65, 20), Qt.AlignLeft, f"{low_x:.6g}")
         painter.drawText(QRectF(area.right() - 65, area.bottom() + 3, 65, 20), Qt.AlignRight, f"{high_x:.6g}")
         painter.drawText(QRectF(area.left() + 65, area.bottom() + 3, max(1, area.width() - 130), 20), Qt.AlignCenter, "Z 指令 / 脉冲")
@@ -290,12 +333,16 @@ class FocusCurve(QWidget):
 
 class XYRouteView(FocusCurve):
     """XY 路线/已提交图块；沿用图集事件，不把固定 Z 画成清晰度曲线。"""
+    target_selected = pyqtSignal(int)
+
     def __init__(self):
         super().__init__()
         self.targets = []
         self.preview = None
         self.failed_point = None
-        self.setFixedHeight(174)
+        self.preview_selection = None
+        self.score_map = False
+        self.setMinimumHeight(174)
 
     def plot_area(self):
         return QRectF(53, 62, max(1, self.width() - 73), max(1, self.height() - 92))
@@ -317,6 +364,7 @@ class XYRouteView(FocusCurve):
             def project(x, y):
                 return area.center() + QPointF((x-(left+right)/2)*scale, ((top+bottom)/2-y)*scale)
             self.preview_origin = project(origin["x_mm"], origin["y_mm"])
+            self.preview_segments = [project(p["x_mm"], p["y_mm"]) for p in self.preview.get("first_segments", [])]
             self.preview_corners = [project(p["xy_mm"]["x_mm"], p["xy_mm"]["y_mm"])
                                     for p in self.preview.get("xy_corners") or []]
             self.footprint = QPolygonF([QPointF(u*scale, -v*scale) for u, v in offsets])
@@ -328,18 +376,60 @@ class XYRouteView(FocusCurve):
                         area.bottom() - (0.5 if dy == 0 else (y - bottom) / dy) * area.height()) for x, y in zip(xs, ys)]
 
     def point_positions(self):
-        points = self.route_positions()
+        points = self.route_positions() if self.preview else self.grid_positions()
         return [points[r["acquisition_order"]] for r in self.records if 0 <= r["acquisition_order"] < len(points)]
+
+    def grid_positions(self):
+        area = self.plot_area()
+        cols = max((t["column"] for t in self.targets), default=0) + 1
+        rows = max((t["row"] for t in self.targets), default=0) + 1
+        self.cell_w, self.cell_h = area.width()/cols, area.height()/rows
+        return [QPointF(area.left()+(t["column"]+.5)*self.cell_w, area.bottom()-(t["row"]+.5)*self.cell_h)
+                for t in self.targets]
+
+    def cell_rect(self, center):
+        w, h = self.cell_w, self.cell_h
+        return QRectF(center.x()-w/2, center.y()-h/2, max(1, w-2), max(1, h-2))
 
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#f5faff" if self.active else "#f5f5f5"))
-        painter.setPen(QPen(QColor("#236ca4"), 1))
-        painter.drawRect(self.rect().adjusted(1, 1, -2, -2))
+        painter.fillRect(self.rect(), QColor("#f6fafb"))
+        painter.setPen(QColor("#234354"))
         painter.drawText(QRectF(7, 3, max(1, self.width() - 14), 53), Qt.TextWordWrap, self.caption)
+        if self.targets and not self.preview:
+            # 结果按空间行列排格；几何路线预览仍按实际毫米比例绘制。
+            scores = [r["focus_score"] for r in self.records]
+            lo, hi = (min(scores), max(scores)) if scores else (0, 0)
+            legend = f"Tenengrad　浅 {lo:.4g}  —  深 {hi:.4g}" if self.score_map else "拍摄顺序 · 青色已提交"
+            painter.drawText(QRectF(0, self.height()-25, self.width(), 22), Qt.AlignCenter,
+                             legend + "　·　X+ →")
+            painter.drawText(QRectF(2, 62, 45, 30), Qt.AlignCenter, "Y+ ↑")
+            saved = {r["acquisition_order"]: r for r in self.records}
+            for i, p in enumerate(self.grid_positions()):
+                r = saved.get(i)
+                color = QColor("#d9f0ed" if r else "#e7edf1")
+                text = str(i+1)
+                dark = False
+                if self.score_map:
+                    text = ""
+                    if r:
+                        t = (r["focus_score"]-lo)/(hi-lo) if hi > lo else .5
+                        color = QColor.fromRgbF(.88-.86*t, .96-.51*t, .95-.54*t)
+                        dark = t > .64
+                        text = f"{r['focus_score']:.4g}"
+                if self.failed_point and self.failed_point.get("acquisition_order") == i:
+                    color = QColor("#f9c5c3")
+                cell = self.cell_rect(p)
+                painter.fillRect(cell, color)
+                if r and r["sample_id"] == self.selected_id:
+                    painter.setPen(QPen(QColor("#d26920"), 2))
+                    painter.drawRect(cell.adjusted(1, 1, -1, -1))
+                painter.setPen(QColor("#ffffff" if dark else "#163643"))
+                if cell.width() >= self.fontMetrics().horizontalAdvance(text)+4 and cell.height() >= 18:
+                    painter.drawText(cell, Qt.AlignCenter, text)
+            return
         points = self.route_positions()
-        saved = {r["acquisition_order"]: r for r in self.records}
         if points and self.preview:
             if self.preview.get("field_geometry"):
                 painter.setPen(Qt.NoPen)
@@ -353,10 +443,6 @@ class XYRouteView(FocusCurve):
             painter.drawRect(self.bounds_rect)
             for corner in self.preview_corners:
                 painter.drawEllipse(corner, 7, 7)
-            if self.preview.get("xy_start_mm"):
-                painter.setPen(QPen(QColor("#d26920"), 2))
-                painter.drawLine(self.preview_origin, points[0])
-                painter.drawRect(QRectF(self.preview_origin-QPointF(5,5), self.preview_origin+QPointF(5,5)))
         painter.setPen(QPen(QColor("#a8b5c1"), 1))
         if points:
             path = QPainterPath(points[0])
@@ -364,29 +450,40 @@ class XYRouteView(FocusCurve):
                 path.lineTo(point)
             painter.drawPath(path)
         for order, point in enumerate(points):
-            record = saved.get(order)
-            color = "#25855a" if record else "#a8b5c1"
-            if self.failed_point and self.failed_point.get("acquisition_order") == order:
-                color = "#bc3737"
-            if record and record["sample_id"] == self.selected_id:
-                color = "#d26920"
+            color = "#d26920" if order == self.preview_selection else "#498680"
             painter.setPen(QPen(QColor(color), 1))
             painter.setBrush(QColor(color))
             painter.drawEllipse(point, 4, 4)
-            if len(points) <= 64 and (not self.preview or len(points) <= 16):
-                if self.preview:
-                    painter.setPen(QColor("#234354"))
+            if len(points) <= 16:
+                painter.setPen(QColor("#234354"))
                 painter.drawText(QRectF(point.x() - 18, point.y() - 20, 36, 18), Qt.AlignCenter, str(order + 1))
         area = self.plot_area()
+        if points and self.preview and self.preview.get("xy_start_mm"):
+            painter.setPen(QPen(QColor("#d26920"), 2))
+            painter.setBrush(Qt.NoBrush)
+            last = self.preview_origin
+            painter.drawRect(QRectF(last-QPointF(5,5), last+QPointF(5,5)))
+            for p in self.preview_segments:
+                painter.drawLine(last, p)
+                painter.drawEllipse(p, 6, 6)
+                last = p
         painter.setPen(QColor("#46515f"))
         painter.drawText(QRectF(2, 62, 45, 30), Qt.AlignCenter, "Y+ ↑")
         painter.drawText(QRectF(area.left(), area.bottom() + 7, area.width(), 22), Qt.AlignCenter,
-                         "X+ → · 淡绿为有效画幅估算 · 虚线为台轴矩形" if self.preview else "X+ → · 编号为拍摄顺序 · 绿色已提交")
+                         "X+ → · 虚线为台轴范围" if self.preview else "X+ → · 绿色已提交")
         if not points:
             painter.drawText(area, Qt.AlignCenter, "尚无路线")
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
+            return
+        if self.preview and self.targets:
+            points = self.route_positions()
+            index = min(range(len(points)), key=lambda i: (points[i]-event.pos()).manhattanLength())
+            if (points[index]-event.pos()).manhattanLength() <= 15:
+                self.preview_selection = index
+                self.target_selected.emit(index)
+                self.update()
             return
         if not self.active:
             self.activated.emit(self.run_id)
@@ -394,7 +491,7 @@ class XYRouteView(FocusCurve):
         points = self.point_positions()
         if points:
             index = min(range(len(points)), key=lambda i: (points[i].x() - event.x()) ** 2 + (points[i].y() - event.y()) ** 2)
-            if (points[index].x() - event.x()) ** 2 + (points[index].y() - event.y()) ** 2 <= 144:
+            if self.cell_rect(points[index]).contains(event.pos()):
                 self.point_selected.emit(self.records[index]["sample_id"])
 
     def mouseMoveEvent(self, event):
@@ -417,7 +514,7 @@ class ScanPanel(QWidget):
         self.run_order, self.x_ranges = [], {}
         self.thumbnail_cache = OrderedDict()
         self.page = self.gallery_generation = self.image_generation = 0
-        self.history_frame = None
+        self.history_frame = self.history_crop = None
         self.closing = False
         self.file_thread = ScanFilesThread()
         self.file_timer = QTimer(self)
@@ -425,7 +522,7 @@ class ScanPanel(QWidget):
         self.file_timer.timeout.connect(self.poll_files)
         self.file_timer.start()
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(3)
         toolbar = QHBoxLayout()
         self.btn_history = QPushButton("加载历史…")
@@ -435,10 +532,10 @@ class ScanPanel(QWidget):
         self.group_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.group_box.currentIndexChanged.connect(self.change_group)
         self.mode_box = QComboBox()
-        self.mode_box.addItems(["查看", "选区"])
+        self.mode_box.addItems(["点选", "选区"])
         self.mode_box.currentIndexChanged.connect(self.change_mode)
         self.btn_actions = QToolButton()
-        self.btn_actions.setText("图集 / 导出")
+        self.btn_actions.setText("导出与选区")
         self.btn_actions.setPopupMode(QToolButton.InstantPopup)
         menu = QMenu(self.btn_actions)
         self.export_action = menu.addAction("导出当前图集与数据…", lambda: self.choose_export())
@@ -452,26 +549,48 @@ class ScanPanel(QWidget):
         self.btn_expand.setCheckable(True)
         self.btn_expand.setToolTip("收起实时预览，扩大扫描记录区；再次点击还原")
         self.btn_expand.toggled.connect(lambda checked: self.btn_expand.setText("还原" if checked else "展开"))
-        for widget in (self.btn_history, self.group_box, self.mode_box, self.btn_expand, self.btn_actions):
-            toolbar.addWidget(widget, 1 if widget is self.group_box else 0)
+        self.run_box = QComboBox()
+        self.run_box.setMinimumWidth(82)
+        self.run_box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.run_box.activated.connect(lambda i: self.activate_run(self.run_box.itemData(i)))
+        self.layout_box = QComboBox()
+        self.layout_box.addItems(["上下对齐", "叠加"])
+        self.layout_box.currentIndexChanged.connect(self.show_group)
+        self.btn_heatmap = QPushButton("清晰度分布")
+        self.btn_heatmap.setCheckable(True)
+        self.btn_heatmap.toggled.connect(self.show_group)
+        self.btn_heatmap.hide()
+        self.btn_gallery = QPushButton("图集")
+        self.btn_gallery.setCheckable(True)
+        self.btn_gallery.toggled.connect(self.show_gallery)
+        self.btn_zoom = QPushButton("放大选区")
+        self.btn_zoom.clicked.connect(self.zoom_interval)
+        self.btn_reset = QPushButton("全范围")
+        self.btn_reset.clicked.connect(self.reset_view)
+        for widget in (self.btn_history, self.group_box, self.run_box, self.mode_box, self.layout_box,
+                       self.btn_heatmap, self.btn_gallery, self.btn_expand, self.btn_actions):
+            toolbar.addWidget(widget, 1 if widget in (self.group_box, self.run_box) else 0)
         layout.addLayout(toolbar)
         self.title = QLabel("Z 扫描记录 · 尚未加载")
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.title.setTextFormat(Qt.PlainText)
-        layout.addWidget(self.title)
+        legend = QHBoxLayout()
+        legend.addWidget(self.title, 1)
+        legend.addWidget(self.btn_zoom)
+        legend.addWidget(self.btn_reset)
+        layout.addLayout(legend)
         self.curves_host = QWidget()
         self.curves_layout = QVBoxLayout(self.curves_host)
         self.curves_layout.setContentsMargins(2, 2, 2, 2)
         self.curves_layout.setSpacing(3)
         self.curve = FocusCurve()
         self.curves_layout.addWidget(self.curve)
-        self.curves_layout.addStretch()
         self.curves_scroll = QScrollArea()
         self.curves_scroll.setWidgetResizable(True)
         self.curves_scroll.setMinimumWidth(260)
         self.curves_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.curves_scroll.setWidget(self.curves_host)
-        history = QWidget()
+        self.history = history = QWidget()
         history_layout = QVBoxLayout(history)
         history_layout.setContentsMargins(2, 0, 0, 0)
         self.history_caption = QLabel("历史图像（静态）")
@@ -515,27 +634,41 @@ class ScanPanel(QWidget):
         self.description = QLabel("未选择采样点")
         self.description.setTextFormat(Qt.PlainText)
         self.description.setWordWrap(True)
-        self.description.setFixedHeight(self.description.fontMetrics().lineSpacing() * 2 + 2)
+        self.description.setFixedHeight(self.description.fontMetrics().lineSpacing() * 2 + 5)
         self.description.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.file_status = QLabel("")
         self.file_status.setTextFormat(Qt.PlainText)
         self.file_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        layout.addWidget(self.description)
-        actions = QHBoxLayout()
+        actions = self.actions = QHBoxLayout()
         self.btn_revisit = QPushButton("返回此位置")
         self.btn_fine_scan = QPushButton("选区新建扫描")
         for button in (self.btn_revisit, self.btn_fine_scan):
             button.setEnabled(False)
-            button.setFixedWidth(115)
+            button.setMinimumWidth(87)
             actions.addWidget(button)
         self.action_hint = QLabel("请选择采样点或区间")
         self.action_hint.setTextFormat(Qt.PlainText)
         self.action_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        actions.addWidget(self.action_hint, stretch=1)
+        layout.addWidget(self.description)
+        actions.addWidget(self.action_hint, 1)
         layout.addLayout(actions)
         layout.addWidget(self.file_status)
         self.thumbnails.currentItemChanged.connect(self.on_item)
+        self.show_gallery(False)
         self.update_selection()
+
+    def show_gallery(self, checked):
+        self.history.setVisible(checked or isinstance(self.curve, XYRouteView))
+        for widget in (self.thumbnails, self.btn_previous, self.btn_next):
+            widget.setVisible(checked)
+        self.show_history_image()
+
+    def zoom_interval(self):
+        if self.selected_interval:
+            a, b = self.selected_interval
+            pad = max(1, (b-a)*.12)
+            self.set_view((a-pad, b+pad))
+
 
     def queue_file(self, kind, payload):
         if self.closing or not self.file_thread.submit(kind, payload):
@@ -633,9 +766,33 @@ class ScanPanel(QWidget):
 
     def show_group(self):
         group = self.group_box.currentData()
-        for rid in self.run_order:
-            curve = self.runs[rid]["curve"]
-            curve.setVisible(self.runs[rid]["group"] == group)
+        ids = [rid for rid in self.run_order if self.runs[rid]["group"] == group]
+        xy = isinstance(self.curve, XYRouteView)
+        merge = not xy and self.layout_box.currentIndex() == 1
+        self.btn_heatmap.setVisible(xy)
+        for widget in (self.layout_box, self.mode_box, self.btn_zoom, self.btn_reset, self.run_box):
+            widget.setVisible(not xy)
+        if xy:
+            self.curve.score_map = self.btn_heatmap.isChecked()
+            self.btn_heatmap.setText("拍摄顺序" if self.curve.score_map else "清晰度分布")
+            self.curve.update()
+        with QSignalBlocker(self.run_box):
+            self.run_box.clear()
+            for i, rid in enumerate(ids):
+                run = self.runs[rid]["run"]
+                self.run_box.addItem(f"第 {len(ids)-i} 轮 · {run.get('interval_steps', '—')} 脉冲", rid)
+                self.run_box.setItemData(i, self.runs[rid]["curve"].caption, Qt.ToolTipRole)
+            self.run_box.setCurrentIndex(self.run_box.findData(self.active_run_id))
+        for rid, entry in self.runs.items():
+            curve = entry["curve"]
+            curve.overlays = []
+            if entry["group"] == group and not xy:
+                # 上下对齐时让每轮绘图区等高，纵轴仍各用原始分数。
+                curve.setMaximumHeight(16777215 if merge or len(ids) == 1 else 168)
+                curve.setMinimumHeight(132 if merge or len(ids) == 1 else 168)
+            curve.setVisible(entry["group"] == group and (not merge or curve.active))
+        if merge:
+            self.curve.overlays = [self.runs[rid]["curve"] for rid in ids if rid != self.active_run_id]
         self.set_view(self.x_ranges.get(group), automatic=True)
 
     def activate_run(self, run_id):
@@ -644,7 +801,7 @@ class ScanPanel(QWidget):
         self.active_run_id = self.run_id = run_id
         self.selected_sample_id = self.selected_interval = None
         self.image_generation += 1
-        self.history_frame = None
+        self.history_frame = self.history_crop = None
         self.history_caption.setText("历史图像（静态）")
         self.history_image.clear()
         self.history_image.setText("点击曲线点或缩略图查看")
@@ -662,6 +819,7 @@ class ScanPanel(QWidget):
             other["curve"].update()
         with QSignalBlocker(self.group_box):
             self.group_box.setCurrentIndex(self.group_box.findData(entry["group"]))
+        self.show_gallery(self.btn_gallery.isChecked())
         self.show_group()
         self.refresh_thumbnails(0)
         self.curves_scroll.ensureWidgetVisible(self.curve)
@@ -713,6 +871,9 @@ class ScanPanel(QWidget):
     def update_selection(self):
         records = self.selected_records()
         entry = self.runs.get(self.active_run_id)
+        self.btn_zoom.setEnabled(self.selected_interval is not None)
+        self.description.setVisible(self.selected_sample_id is not None)
+        self.file_status.setVisible(bool(self.file_status.text()))
         self.export_action.setEnabled(bool(records) and not self.file_thread.busy("export") and not self.closing)
         self.curve_action.setEnabled(bool(entry) and not self.file_thread.busy("curve") and not self.closing)
         if entry:
@@ -841,7 +1002,7 @@ class ScanPanel(QWidget):
         self.description.setToolTip(self.description.toolTip() + f"\n文件：{record.get('image_path')}\n"
             f"运动请求：{record.get('motion_request_id', '未记录')}\n固定 Z：{record.get('target_steps')} 脉冲")
         self.image_generation += 1
-        self.history_frame = None
+        self.history_frame = self.history_crop = None
         self.history_image.clear()
         self.history_caption.setText(f"历史图像（静态）· 记录 {sample_id + 1}")
         if record.get("image_status", "ok") != "ok":
@@ -853,6 +1014,7 @@ class ScanPanel(QWidget):
                 "run": run, "run_dir": entry["run_dir"], "record": record})
         else:
             self.history_image.setText("未记录原图路径")
+        self.description.show()
         self.selection_changed.emit()
 
     def choose_history(self, initial=""):
@@ -862,6 +1024,7 @@ class ScanPanel(QWidget):
     def load_history(self, directory):
         accepted = self.queue_file("history", {"directory": str(directory)})
         self.file_status.setText("正在读取历史记录并检查原图…" if accepted else "上一次历史加载尚未完成")
+        self.file_status.show()
         return accepted
 
     def choose_export(self):
@@ -918,6 +1081,7 @@ class ScanPanel(QWidget):
         replies, progress = self.file_thread.take_results()
         if progress:
             self.file_status.setText(progress)
+            self.file_status.show()
         for kind, result in replies.items():
             if kind == "history" and not result.get("error"):
                 loaded = 0
@@ -962,6 +1126,10 @@ class ScanPanel(QWidget):
                 else:
                     frame = cv.cvtColor(result["frame"], cv.COLOR_BGR2RGB)
                     self.history_frame = QImage(frame.data, frame.shape[1], frame.shape[0], frame.strides[0], QImage.Format_RGB888).copy()
+                    if result.get("crop") is not None:
+                        crop = cv.cvtColor(result["crop"], cv.COLOR_BGR2RGB)
+                        self.history_crop = QImage(crop.data, crop.shape[1], crop.shape[0], crop.strides[0],
+                                                   QImage.Format_RGB888).copy()
                     self.history_caption.setText(f"历史原图（静态）· {result['image_size'][0]}×{result['image_size'][1]}")
                     self.show_history_image()
             elif kind == "export" and result.get("export_dir"):
