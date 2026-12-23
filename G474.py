@@ -126,6 +126,8 @@ def read_reply(control, timeout):
             if control.xy_rx:
                 line = control.xy_rx.decode("ascii")
                 control.xy_rx.clear()
+                if control.runtime:
+                    control.runtime.wire("rx", line)
                 if line == "BOOT V=1":
                     control.xy_session = None
                     control.xy_protocol_ready = False
@@ -145,6 +147,8 @@ def read_reply(control, timeout):
 
 def write_packet(control, packet):
     """所有发送（包括 KEEP）都检查整包写入，失败后先恢复行边界。"""
+    if control.runtime and not packet.startswith((b"KEEP_Z ", b"KEEP ")):
+        control.runtime.wire("tx_attempt", packet.decode("ascii", "replace").strip())
     try:
         written = control.xy_ser.write(packet)
         if written != len(packet):
@@ -734,9 +738,11 @@ def service_reference(control):
     elapsed = time.monotonic() - control.z_keep_sent
     lease = control.z_capabilities.get("LEASE_MS", 400) / 1000
     if elapsed >= lease:
+        control.last_keep_interval_ms = round(elapsed * 1000, 2)
         lose_z_reference(control, "PC 未及时保活，旧参考不能复活")
         raise TimeoutError("G474 Z 保活超时，参考失效；不续扫")
     if elapsed >= 0.08:
+        control.last_keep_interval_ms = round(elapsed * 1000, 2)
         write(control, "KEEP_Z", request_id=control.z_keep_id)
         control.z_keep_sent = time.monotonic()
 
@@ -793,6 +799,7 @@ def reference_z(control):
     if values != {"REF": "VALID", "TOTAL": 0}:
         raise RuntimeError("G474 未确认新的 Z 零参考")
     control.z_keep_id = control.g474_last_reply_id
+    control.last_keep_interval_ms = None
     control.z_keep_sent = started
     control.z_reference_id = control.z_keep_id
     control.z_reference_confirmed = True

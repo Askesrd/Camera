@@ -58,7 +58,8 @@ def create_run(session_dir, config):
            "image_format": "PNG", "png_compression": 1,
            "created_at": datetime.now(timezone(timedelta(hours=8))).isoformat()}
     write_json(path / "run.json", run)
-    session["runs"].append({"run_id": run_id, "directory": run_id})
+    session["runs"].append({"run_id": run_id, "directory": run_id, "sample_name": run.get("sample_name", ""),
+                            "scan_kind": run.get("scan_kind", "z")})
     write_json(session_dir / "session.json", session)
     return path
 

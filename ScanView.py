@@ -66,11 +66,14 @@ class ScanFilesThread(QThread):
         self.condition = threading.Condition()
         self.stopping = threading.Event()
         self.jobs, self.replies = OrderedDict(), {}
+        self.moving_session = False
         self.current = None
         self.progress = ""
 
     def submit(self, kind, payload):
         with self.condition:
+            if self.moving_session:
+                return False
             if self.stopping.is_set() or (kind in ("history", "export", "curve")
                                          and (kind == self.current or kind in self.jobs or kind in self.replies)):
                 return False
@@ -715,11 +718,30 @@ class ScanPanel(QWidget):
             self.show_group()
         return True
 
+    def relocate_session(self, old, new):
+        for run_id, entry in self.runs.items():
+            directory = Path(entry["run_dir"])
+            if directory.parent == old and entry["run"].get("session_id") == old.name:
+                entry["run_dir"] = str(new / directory.name)
+                self.update_caption(run_id)
+        # 已打开的其他历史会话和导出副本不重新绑定。
+        if self.active_run_id:
+            self.update_selection()
+        self.file_status.setToolTip(self.file_status.toolTip().replace(str(old), str(new)))
+
+    def set_live_caption(self, run_id, text):
+        entry = self.runs.get(run_id)
+        if entry and entry["live"] and entry.get("progress") != text:
+            entry["progress"] = text
+            self.update_caption(run_id)
+
     def update_caption(self, run_id):
         entry = self.runs[run_id]
         run = entry["run"]
         state = {"running": "采集中", "completed": "完成", "cancelled": "已取消",
                  "failed": "失败", "interrupted": "中断记录", "preparing": "准备中"}.get(run.get("status"), "记录")
+        if entry["live"] and entry.get("progress"):
+            state = entry["progress"]
         if "export_source_status" in run:
             state = "导出副本" if run.get("status") == "completed" else "未完成导出"
         exposure = run.get("exposure_readback_us")

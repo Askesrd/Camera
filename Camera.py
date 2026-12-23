@@ -20,7 +20,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from ScanStorage import create_session, write_image
 
 
-SAVE_DIR = Path.home() / "Desktop" / "111"
+SAVE_DIR = Path.home() / "Pictures" / "Microscope"
 WAIT_FRAME_HRESULTS = {0x8001011F, 0x8000000A}
 MODE_FPS = {0: 15, 1: 50, 2: 60}
 
@@ -76,6 +76,7 @@ class CameraThread(QThread):
         self.frame_info_api = None
         self.preview_frame = None
         self.save_session = None
+        self.moving_session = False
 
         self.running = True
 
@@ -126,6 +127,8 @@ class CameraThread(QThread):
             self.running = False
             self.capture_cancel.set()
         with self.exposure_lock:
+            if text != "stop" and self.moving_session:
+                return False
             if text != "stop" and self.camera_owner != "manual":
                 self.text_ready.emit("相机由当前采集任务持有，请先结束该任务")
                 return False
@@ -160,7 +163,7 @@ class CameraThread(QThread):
 
     def acquire_capture(self, owner):
         with self.exposure_lock:
-            if (not owner or owner == "manual" or not self.running or self.cam is None
+            if (not owner or owner == "manual" or not self.running or self.cam is None or self.moving_session
                     or self.camera_owner != "manual" or self.camera_busy
                     or self.manual_processing
                     or self.recording or self.auto_capture or not self.commands.empty()
@@ -177,6 +180,9 @@ class CameraThread(QThread):
     def request_camera_settings(self, config, request_id, owner):
         return self.queue_camera_request({"kind": "settings", "config": copy.deepcopy(config),
                                          "request_id": request_id, "owner": owner})
+
+    def request_camera_check(self, request_id, owner):
+        return self.queue_camera_request({"kind": "verify", "request_id": request_id, "owner": owner})
 
     def request_capture(self, request_id, run_id, sample_id, owner, count=3, debug=False):
         return self.queue_camera_request({"kind": "capture", "request_id": request_id,
@@ -459,6 +465,12 @@ class CameraThread(QThread):
                 result.update(status="completed", requested=copy.deepcopy(config), readback=settings,
                               diagnostic=copy.deepcopy(self.diagnostics), capture_info=capture_info)
                 self.show_exposure(force=True)
+            elif request["kind"] == "verify":
+                # 继续只回读，不能把被改变的参数写回去掩盖差异。
+                settings = self.read_camera_settings(processing=True)
+                if settings != self.locked_settings or self.capture_policy != "continuous_auto":
+                    raise ValueError("暂停期间相机参数或采集策略已改变")
+                result.update(status="completed", readback=settings, diagnostic=copy.deepcopy(self.diagnostics))
             elif request["kind"] == "capture":
                 packets, method = self.capture_frames(request["count"], request["debug"])
                 if self.running and not self.capture_cancel.is_set():
@@ -838,7 +850,7 @@ class CameraThread(QThread):
             self.text_ready.emit("自动截图结束")
 
     def get_output_dir(self):
-        # 每次启动首次保存时新建 Session，不复用上次的截图/录像编号。
+        # 应用已在连接前绑定工作会话。保留单独使用 CameraThread 时的兼容入口。
         if self.save_session is None:
             self.save_session = create_session(SAVE_DIR, "手动采集")
         return self.save_session

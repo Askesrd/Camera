@@ -11,7 +11,12 @@
 !/Laplacian.py
 !/ScanStorage.py
 !/Scan.py
+!/ScanPlan.py
 !/ScanView.py
+!/Workspace.py
+!/WorkSession.py
+!/SessionBar.py
+!/SessionMove.py
 !/main.py
 !/test.py
 !/testmain.py

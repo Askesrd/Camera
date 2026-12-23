@@ -111,6 +111,8 @@ class ControlThread(QThread):
         self.z_motion_result = {}
         self.z_keep_id = None
         self.z_keep_sent = 0.0
+        self.last_keep_interval_ms = None
+        self.runtime = None
         self.g474_last_reply_id = None
         self.connection_id = uuid.uuid4().hex
         self.z_reference_id = None
@@ -120,6 +122,7 @@ class ControlThread(QThread):
         self.control_owner = "manual"
         self.view_context_id = uuid.uuid4().hex
         self.request_context = {}
+        self.rejected_request = None
 
         self.running = True
         self.busy = True    # 串口初始化完成前不接收运动
@@ -132,16 +135,24 @@ class ControlThread(QThread):
 
     def send_command(self, command, axis="", value=0, owner="manual", request_id=None, reference=None):
         """GUI 只放入一条任务；运动期间不积压点击，也不在这里读写串口。"""
+        def reject(reason):
+            if request_id is not None:
+                self.rejected_request = (request_id, reason)
+            if self.runtime:
+                self.runtime.control_event(self, "control_rejected", command=command, axis=axis,
+                    task_id=owner, reason=reason, request_id=request_id, fault=True)
+            self.text_ready.emit(reason)
+            return False
+
         with self.command_lock:
+            if self.runtime and self.runtime.moving and command != "xy_stop":
+                return reject("会话迁移期间不接受新控制任务")
             if not self.running or self.busy:
-                self.text_ready.emit("控制器忙，请等待完成或先停止当前运动")
-                return False
+                return reject("控制器忙，请等待完成或先停止当前运动" if self.running else "控制线程已退出")
             if command != "snapshot" and owner != self.control_owner:
-                self.text_ready.emit("运动控制权由其他任务持有，请先停止该任务")
-                return False
+                return reject("运动控制权由其他任务持有，请先停止该任务")
             if owner != "manual" and self.cancel_motion.is_set() and command != "snapshot":
-                self.text_ready.emit("当前任务已取消，不能继续发送运动")
-                return False
+                return reject("当前任务已取消，不能继续发送运动")
             if command == "jog" and axis == "XY":
                 if (not isinstance(value, tuple) or len(value) != 2
                         or any(v not in (-1, 0, 1) for v in value) or value == (0, 0)):
@@ -150,8 +161,7 @@ class ControlThread(QThread):
                 limit = G474.XY_MAX_SPEED_MM_S if self.xy_backend == "g474" else 100
                 if (axis not in ("X", "Y") or type(value) not in (int, float)
                         or not math.isfinite(value) or not 0.00001 <= value <= limit):
-                    self.text_ready.emit(f"速度设置超出 0.00001–{limit:g} mm/s，未下发")
-                    return False
+                    return reject(f"速度设置超出 0.00001–{limit:g} mm/s，未下发")
             elif command == "xy_defaults":
                 if axis != "XY" or self.xy_backend != "g474":
                     return False
@@ -185,23 +195,25 @@ class ControlThread(QThread):
 
             port = self.z_ser if axis == "Z" else self.xy_ser
             if command not in ("position", "snapshot", "invalidate", "xy_check") and (port is None or not port.is_open):
-                self.text_ready.emit("对应设备未连接，请在启动时选择正确串口")
-                return False
+                return reject("对应设备未连接，请在启动时选择正确串口")
             if self.xy_backend == "g474":
                 if command in ("speed", "xy_defaults") and not self.xy_can_configure():
-                    self.text_ready.emit("XY 参数设置不可用，请核对连接和固件状态")
-                    return False
+                    return reject("XY 参数设置不可用，请核对连接和固件状态")
                 if command in ("move", "jog", "xy_to") and axis in ("X", "Y", "XY"):
                     axes = ("".join(a for a, d in zip("XY", value) if d)
                             if command == "jog" and axis == "XY" else axis)
                     problem = self.xy_move_problem(axes)
                     if problem:
-                        self.text_ready.emit(problem)
-                        return False
+                        return reject(problem)
             if (self.z_backend == "g474" and axis == "Z" and command in ("move", "jog", "z_to")
                     and not self.position_snapshot()["z_motion_ready"]):
-                self.text_ready.emit("请先核对 G474/ASI，并明确确认 Z 接线和建立零参考")
-                return False
+                state = self.position_snapshot()
+                missing = [name for name, ok in (
+                    ("Z 扩展", self.z_supported), ("XY 就绪", self.xy_ready),
+                    ("未锁定", not self.xy_motion_locked), ("Z 空闲", self.z_state == "IDLE"),
+                    ("Z 参考", state["z_reference_confirmed"]), ("Z 位置", state["z_position_valid"]),
+                    ("Z 保活", self.z_keep_id)) if not ok]
+                return reject("请先核对 G474/ASI，并明确确认 Z 接线和建立零参考，未通过：" + "、".join(missing))
             if self.control_owner == "manual":
                 self.cancel_motion.clear()
             self.jog_alive = time.monotonic()
@@ -210,12 +222,17 @@ class ControlThread(QThread):
             if command == "z_to" and reference is not None:
                 self.request_context["reference"] = {key: reference.get(key) for key in Z_REFERENCE_FIELDS}
             self.commands.put_nowait((command, axis, value))
+            if self.runtime and command != "snapshot":
+                self.runtime.log("control_request", task_id=owner, request_id=self.request_context["request_id"],
+                                 command=command, axis=axis, value=value)
         self.busy_changed.emit(True)
         return True
 
     def acquire_control(self, owner):
         """锁住整个任务；停稳、拍照、写盘期间也不允许手动插入运动。"""
         with self.command_lock:
+            if self.runtime and self.runtime.moving:
+                return False
             if not owner or owner == "manual" or not self.running or self.busy or self.control_owner != "manual":
                 return False
             self.control_owner = owner
@@ -287,6 +304,8 @@ class ControlThread(QThread):
             }
 
     def invalidate_z_reference(self, reason):
+        if self.runtime:
+            self.runtime.control_event(self, "z_reference_invalidated", reason=reason, fault=True)
         self.z_keep_id = None
         self.z_hardware_confirmed = False
         self.z_reference_id = None
